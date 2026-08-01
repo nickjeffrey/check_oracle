@@ -1,0 +1,4342 @@
+#!/opt/check_oracle/venv/bin/python
+"""
+Nagios plugin for Oracle listener, connection, sessions, blocking, locks, cache, tablespace, and approved SELECT-query checks.
+
+Uses python-oracledb Thin mode and returns standard Nagios exit codes:
+0 OK, 1 WARNING, 2 CRITICAL, 3 UNKNOWN.
+"""
+
+from __future__ import annotations
+
+import argparse
+import decimal
+import datetime
+import os
+import re
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+from typing import NoReturn, Sequence
+
+import oracledb
+
+OK, WARNING, CRITICAL, UNKNOWN = 0, 1, 2, 3
+STATUS_TEXT = {OK: "OK", WARNING: "WARNING", CRITICAL: "CRITICAL", UNKNOWN: "UNKNOWN"}
+DEFAULT_DEBUG_ROWS = 25
+VERSION = "1.31.0"
+
+MODE_CATEGORIES = {
+    "Connectivity": ("listener", "tnsping", "connect"),
+    "Availability and topology": ("instance", "rac", "services", "cdb", "pdb"),
+    "Capacity and resources": ("sessions", "processes", "transactions", "resource_limits", "tablespace", "temp", "undo", "filesystem"),
+    "Storage and recovery": ("asm", "asm_disk", "asm_rebalance", "datafile_status", "flash_recovery", "fra_files", "fra_restore_points", "archive", "archive_dest", "backup", "flashback"),
+    "Performance": ("cache", "pga", "sga", "memory", "io", "redo", "wait_events", "top_waits", "active_sessions", "services_latency", "longops", "resource_manager", "segment_growth"),
+    "Concurrency and jobs": ("blocking", "locks", "jobs", "scheduler_windows", "datapump"),
+    "Integrity and maintenance": ("invalid_objects", "dictionary_errors", "unusable_indexes", "stale_statistics", "patches", "password_expiry", "audit_growth", "alerts"),
+    "High availability and replication": ("dataguard", "standby_apply", "goldengate"),
+    "SQL management": ("sql_profiles", "sql_plan", "sql"),
+}
+ALL_MODES = tuple(mode for modes in MODE_CATEGORIES.values() for mode in modes)
+MODE_ALIASES = {"tnsping": "listener"}
+
+
+def normalize_mode(mode: str) -> str:
+    """Return the canonical implementation name for a supported mode."""
+    return MODE_ALIASES.get(mode, mode)
+
+
+def format_mode_list() -> str:
+    lines = [f"check_oracle {VERSION}", "", "Available modes:", ""]
+    for category, modes in MODE_CATEGORIES.items():
+        lines.append(category)
+        lines.extend(f"  {mode}" for mode in modes)
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+class ListModesAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(format_mode_list())
+        parser.exit(0)
+
+FORBIDDEN_SQL = re.compile(
+    r"\b("
+    r"ALTER|ANALYZE|AUDIT|BEGIN|CALL|COMMENT|COMMIT|CREATE|DELETE|DROP|"
+    r"EXEC|EXECUTE|GRANT|INSERT|LOCK|MERGE|NOAUDIT|PLSQL|RENAME|REVOKE|"
+    r"ROLLBACK|TRUNCATE|UPDATE"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+class PluginTimeout(Exception):
+    """Raised when the plugin exceeds its overall timeout."""
+
+
+def timeout_handler(signum: int, frame: object) -> NoReturn:
+    raise PluginTimeout("plugin timeout exceeded")
+
+
+def die(code: int, message: str) -> NoReturn:
+    print(f"ORACLE {STATUS_TEXT[code]} - {message}")
+    raise SystemExit(code)
+
+
+def debug_print(enabled_level: int, required_level: int, text: str = "") -> None:
+    if enabled_level >= required_level:
+        print(text)
+
+
+def read_text_file(path: str, description: str) -> str:
+    file_path = Path(path)
+    try:
+        value = file_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        die(UNKNOWN, f"cannot read {description} '{file_path}': {exc}")
+    value = value.strip()
+    if not value:
+        die(UNKNOWN, f"{description} '{file_path}' is empty")
+    return value
+
+
+def password_source(args: argparse.Namespace) -> str:
+    if args.password is not None:
+        return "command line (--password)"
+    if args.password_file is not None:
+        return f"password file ({args.password_file})"
+    if args.password_stdin:
+        return "standard input (--password-stdin)"
+    return "not configured"
+
+
+def read_password(args: argparse.Namespace) -> str:
+    if args.password is not None:
+        if args.password == "":
+            die(UNKNOWN, "--password must not be empty")
+        return args.password
+    if args.password_file is not None:
+        return read_text_file(args.password_file, "password file")
+    if args.password_stdin:
+        value = sys.stdin.readline()
+        if value == "":
+            die(UNKNOWN, "no password received on stdin")
+        value = value.rstrip("\r\n")
+        if value == "":
+            die(UNKNOWN, "password received on stdin is empty")
+        return value
+    die(UNKNOWN, "no password source configured")
+
+
+def strip_leading_sql_comments(query: str) -> str:
+    text = query.lstrip()
+    while True:
+        if text.startswith("--"):
+            newline = text.find("\n")
+            if newline < 0:
+                return ""
+            text = text[newline + 1 :].lstrip()
+            continue
+        if text.startswith("/*"):
+            end = text.find("*/", 2)
+            if end < 0:
+                die(UNKNOWN, "unterminated SQL block comment")
+            text = text[end + 2 :].lstrip()
+            continue
+        return text
+
+
+def sql_without_comments(query: str) -> str:
+    query = re.sub(r"/\*.*?\*/", " ", query, flags=re.DOTALL)
+    query = re.sub(r"--[^\r\n]*", " ", query)
+    return query
+
+
+def normalize_query(query: str) -> str:
+    query = query.strip()
+    if query.endswith(";"):
+        query = query[:-1].rstrip()
+    if not query:
+        die(UNKNOWN, "query is empty")
+
+    executable = strip_leading_sql_comments(query)
+    if not re.match(r"^(SELECT|WITH)\b", executable, re.IGNORECASE):
+        die(UNKNOWN, "query must begin with SELECT or WITH")
+
+    inspected = sql_without_comments(query)
+    if ";" in inspected:
+        die(UNKNOWN, "multiple SQL statements are not permitted")
+
+    inspected = re.sub(r"'(?:''|[^'])*'", "''", inspected)
+    if FORBIDDEN_SQL.search(inspected):
+        die(UNKNOWN, "query contains a prohibited SQL keyword")
+    return query
+
+
+def read_query(args: argparse.Namespace) -> str:
+    choices = sum(bool(x) for x in (args.query is not None, args.query_file is not None))
+    if choices != 1:
+        die(UNKNOWN, "use exactly one of --query or --query-file")
+    if args.query_file:
+        return normalize_query(read_text_file(args.query_file, "query file"))
+    if args.query == "-":
+        data = sys.stdin.read()
+        if not data.strip():
+            die(UNKNOWN, "no SQL received on stdin")
+        return normalize_query(data)
+    return normalize_query(args.query)
+
+
+def parse_number(value: object) -> decimal.Decimal:
+    if value is None:
+        die(UNKNOWN, "query returned NULL")
+    if isinstance(value, decimal.Decimal):
+        return value
+    try:
+        return decimal.Decimal(str(value).strip())
+    except (decimal.InvalidOperation, ValueError):
+        die(UNKNOWN, f"query result is not numeric: {value!r}")
+
+
+def parse_range(spec: str | None) -> tuple[decimal.Decimal | None, decimal.Decimal | None, bool]:
+    if spec is None:
+        return None, None, False
+    text = spec.strip()
+    invert = text.startswith("@")
+    if invert:
+        text = text[1:]
+    if ":" not in text:
+        return decimal.Decimal("0"), decimal.Decimal(text), invert
+    start_text, end_text = text.split(":", 1)
+    start = None if start_text in ("", "~") else decimal.Decimal(start_text)
+    end = None if end_text == "" else decimal.Decimal(end_text)
+    return start, end, invert
+
+
+def interval_seconds(value: object) -> decimal.Decimal:
+    """Convert Oracle interval/timedelta/string values to seconds."""
+    if value is None:
+        return decimal.Decimal(0)
+    if isinstance(value, datetime.timedelta):
+        return decimal.Decimal(str(value.total_seconds()))
+    if isinstance(value, (int, float, decimal.Decimal)):
+        return parse_number(value)
+    text = str(value).strip()
+    # Common Oracle display: +DD HH:MI:SS[.FF]
+    match = re.fullmatch(r"([+-]?)(\d+)\s+(\d{1,2}):(\d{1,2}):(\d{1,2}(?:\.\d+)?)", text)
+    if match:
+        sign = -1 if match.group(1) == "-" else 1
+        days = decimal.Decimal(match.group(2))
+        hours = decimal.Decimal(match.group(3))
+        minutes = decimal.Decimal(match.group(4))
+        seconds = decimal.Decimal(match.group(5))
+        return decimal.Decimal(sign) * (days * 86400 + hours * 3600 + minutes * 60 + seconds)
+    # Accept HH:MI:SS for test/custom-driver representations.
+    match = re.fullmatch(r"([+-]?)(\d{1,3}):(\d{1,2}):(\d{1,2}(?:\.\d+)?)", text)
+    if match:
+        sign = -1 if match.group(1) == "-" else 1
+        return decimal.Decimal(sign) * (
+            decimal.Decimal(match.group(2)) * 3600
+            + decimal.Decimal(match.group(3)) * 60
+            + decimal.Decimal(match.group(4))
+        )
+    raise decimal.InvalidOperation(f"unsupported Oracle interval value: {text!r}")
+
+
+def range_alerts(value: decimal.Decimal, spec: str | None) -> bool:
+    if spec is None:
+        return False
+    try:
+        start, end, invert = parse_range(spec)
+    except decimal.InvalidOperation:
+        die(UNKNOWN, f"invalid Nagios threshold range: {spec!r}")
+    inside = True
+    if start is not None and value < start:
+        inside = False
+    if end is not None and value > end:
+        inside = False
+    return inside if invert else not inside
+
+
+def format_decimal(value: decimal.Decimal) -> str:
+    normalized = value.normalize()
+    rendered = format(normalized, "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return rendered or "0"
+
+
+def safe_perf_label(label: str) -> str:
+    return label.replace("'", "''")
+
+
+def display_value(value: object) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bytes):
+        return value.hex()
+    text = str(value)
+    return text.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+
+
+def format_result_table(column_names: Sequence[str], rows: Sequence[Sequence[object]]) -> str:
+    rendered_rows = [[display_value(value) for value in row] for row in rows]
+    widths = [len(str(name)) for name in column_names]
+    for row in rendered_rows:
+        for index, value in enumerate(row):
+            widths[index] = max(widths[index], len(value))
+
+    header = "  ".join(str(name).ljust(widths[i]) for i, name in enumerate(column_names))
+    separator = "  ".join("-" * widths[i] for i in range(len(widths)))
+    lines = [header, separator]
+    for row in rendered_rows:
+        lines.append("  ".join(value.ljust(widths[i]) for i, value in enumerate(row)))
+    return "\n".join(lines)
+
+
+def effective_debug_level(args: argparse.Namespace) -> int:
+    return max(args.debug_level, 2 if args.debug else 0)
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    if args.timeout < 1 or args.connect_timeout < 1:
+        die(UNKNOWN, "timeouts must be positive integers")
+    if not 1 <= args.port <= 65535:
+        die(UNKNOWN, "port must be between 1 and 65535")
+    if args.debug_level not in (0, 1, 2, 3):
+        die(UNKNOWN, "--debug-level must be 0, 1, 2, or 3")
+    if args.debug_rows < 1:
+        die(UNKNOWN, "--debug-rows must be at least 1")
+
+    sql_only = (
+        "query", "query_file", "label", "expect", "expect_regex", "unit",
+        "minimum", "maximum",
+    )
+    if args.mode != "sql":
+        for name in sql_only:
+            value = getattr(args, name)
+            default = {"label": "oracle_query", "unit": ""}.get(name)
+            if value not in (None, default):
+                die(UNKNOWN, f"--{name.replace('_', '-')} is only valid with --mode sql")
+
+    threshold_modes = ("sql", "cache", "tablespace", "sessions", "processes", "transactions", "blocking", "locks", "archive", "flash_recovery", "pga", "sga", "backup", "invalid_objects", "dataguard", "wait_events", "asm", "temp", "undo", "jobs", "alerts", "redo", "io", "rac", "services", "asm_rebalance", "datapump", "longops", "password_expiry", "unusable_indexes", "datafile_status", "stale_statistics", "dictionary_errors", "segment_growth", "filesystem", "asm_disk", "archive_dest", "active_sessions", "top_waits", "pdb", "cdb", "scheduler_windows", "audit_growth", "flashback", "resource_limits", "sql_profiles", "services_latency", "sql_plan", "goldengate")
+    if args.mode not in threshold_modes:
+        for name in ("warning", "critical"):
+            if getattr(args, name) is not None:
+                die(UNKNOWN, f"--{name} is not valid with --mode {args.mode}")
+
+    if args.mode != "filesystem" and args.path:
+        die(UNKNOWN, "--path is only valid with --mode filesystem")
+    if args.mode == "filesystem" and not args.path:
+        die(UNKNOWN, "at least one --path is required with --mode filesystem")
+
+    if args.mode != "tablespace":
+        for name in ("tablespace", "tablespace_view", "database", "server"):
+            if getattr(args, name) is not None:
+                die(UNKNOWN, f"--{name.replace('_', '-')} is only valid with --mode tablespace")
+        if args.exclude_tablespace:
+            die(UNKNOWN, "--exclude-tablespace is only valid with --mode tablespace")
+        if args.top != 5:
+            die(UNKNOWN, "--top is only valid with --mode tablespace")
+
+    if args.top < 0:
+        die(UNKNOWN, "--top must be zero or greater")
+
+    if args.tablespace_view is not None and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_$#]*(?:\.[A-Za-z][A-Za-z0-9_$#]*)?", args.tablespace_view):
+        die(UNKNOWN, "--tablespace-view must be an unquoted Oracle object name, optionally schema-qualified")
+
+    if args.mode == "tablespace":
+        if (args.database is not None or args.server is not None) and args.tablespace_view is None:
+            die(UNKNOWN, "--database and --server require --tablespace-view")
+        if args.tablespace is not None and args.exclude_tablespace:
+            die(UNKNOWN, "--tablespace cannot be combined with --exclude-tablespace")
+
+    if args.mode in ("listener", "tnsping"):
+        for name in ("username", "password", "password_file"):
+            if getattr(args, name) is not None:
+                die(UNKNOWN, f"--{name.replace('_', '-')} is not valid with --mode {args.mode}")
+        if args.password_stdin:
+            die(UNKNOWN, f"--password-stdin is not valid with --mode {args.mode}")
+
+    if args.mode in ("connect", "sessions", "processes", "transactions", "blocking", "locks", "archive", "flash_recovery", "pga", "sga", "backup", "invalid_objects", "dataguard", "wait_events", "asm", "temp", "undo", "instance", "jobs", "alerts", "redo", "io", "rac", "services", "asm_rebalance", "datapump", "longops", "fra_files", "patches", "resource_manager", "standby_apply", "memory", "fra_restore_points", "password_expiry", "unusable_indexes", "datafile_status", "stale_statistics", "dictionary_errors", "segment_growth", "asm_disk", "archive_dest", "active_sessions", "top_waits", "pdb", "cdb", "scheduler_windows", "audit_growth", "flashback", "resource_limits", "sql_profiles", "services_latency", "sql_plan", "goldengate", "cache", "tablespace", "sql"):
+        for name in ("service", "username"):
+            if not getattr(args, name):
+                die(UNKNOWN, f"--{name.replace('_', '-')} is required with --mode {args.mode}")
+
+        password_sources = sum((
+            args.password is not None,
+            args.password_file is not None,
+            args.password_stdin,
+        ))
+        if password_sources != 1:
+            die(UNKNOWN, "use exactly one of --password, --password-file, or --password-stdin")
+
+        if args.mode == "sql" and args.password_stdin and args.query == "-":
+            die(UNKNOWN, "--password-stdin cannot be combined with --query -")
+
+    if args.mode == "sql":
+        if args.expect and args.expect_regex:
+            die(UNKNOWN, "use only one of --expect or --expect-regex")
+        if (args.expect or args.expect_regex) and (args.warning or args.critical):
+            die(UNKNOWN, "text checks cannot also use numeric thresholds")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="check_oracle", description="Nagios Oracle monitoring plugin")
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}",
+        help="Show the plugin version and exit",
+    )
+    parser.add_argument(
+        "--list-modes",
+        nargs=0,
+        action=ListModesAction,
+        help="List supported monitoring modes by category and exit",
+    )
+    parser.add_argument("--mode", choices=ALL_MODES, required=True)
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--path", action="append", default=[], metavar="PATH", help="Filesystem path to check; may be repeated with --mode filesystem")
+    parser.add_argument("--port", type=int, default=1521)
+    parser.add_argument("--service")
+    parser.add_argument("--tablespace", help="Restrict tablespace mode to one tablespace name")
+    parser.add_argument(
+        "--tablespace-view",
+        help=("Read tablespace data from a DBA-approved view instead of "
+              "DBA_TABLESPACE_USAGE_METRICS; the view must expose "
+              "TABLESPACE_NAME and USED_PCT columns"),
+    )
+    parser.add_argument(
+        "--database",
+        help="With --tablespace-view, include only rows matching DATABASE_NAME",
+    )
+    parser.add_argument(
+        "--server",
+        help="With --tablespace-view, include only rows matching SERVER_NAME",
+    )
+    parser.add_argument(
+        "--exclude-tablespace",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Exclude a tablespace by name; may be specified more than once",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=5,
+        metavar="N",
+        help=("Number of highest-utilization tablespaces shown in the status "
+              "summary (default: 5; use 0 to suppress the list)"),
+    )
+    parser.add_argument("--username")
+    parser.add_argument(
+        "--password",
+        help="Oracle password on the command line (visible to process listings)",
+    )
+    parser.add_argument("--password-file")
+    parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read the Oracle password from the first line of standard input",
+    )
+    parser.add_argument("--query", help="Inline SQL; use '-' to read SQL from stdin")
+    parser.add_argument("--query-file")
+    parser.add_argument("--label", default="oracle_query")
+    parser.add_argument("--warning", help="Nagios numeric threshold")
+    parser.add_argument("--critical", help="Nagios numeric threshold")
+    parser.add_argument("--expect", help="Expected exact text value")
+    parser.add_argument("--expect-regex", help="Expected full-match regular expression")
+    parser.add_argument("--unit", default="")
+    parser.add_argument("--minimum")
+    parser.add_argument("--maximum")
+    parser.add_argument("--timeout", type=int, default=30)
+    parser.add_argument("--connect-timeout", type=int, default=10)
+    parser.add_argument("--debug", action="store_true",
+                        help="Equivalent to --debug-level 2 in all modes")
+    parser.add_argument("--debug-level", type=int, default=0, metavar="0-3",
+                        help="Diagnostics: 0 none, 1 basic, 2 detailed, 3 extended")
+    parser.add_argument("--debug-rows", type=int, default=DEFAULT_DEBUG_ROWS,
+                        help=f"Maximum list/result rows shown in debug output (default: {DEFAULT_DEBUG_ROWS})")
+    parser.add_argument("--verbose", action="store_true",
+                        help="Deprecated alias for SQL --debug-level 1")
+    return parser
+
+
+def resolve_addresses(host: str, port: int) -> list[tuple[int, str]]:
+    try:
+        records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        die(CRITICAL, f"DNS resolution failed for {host}: {exc}")
+    addresses = []
+    seen = set()
+    for family, _socktype, _proto, _canonname, sockaddr in records:
+        key = (family, sockaddr[0])
+        if key not in seen:
+            seen.add(key)
+            addresses.append(key)
+    return addresses
+
+
+def family_name(family: int) -> str:
+    if family == socket.AF_INET:
+        return "IPv4"
+    if family == socket.AF_INET6:
+        return "IPv6"
+    return str(family)
+
+
+def listener_check(args: argparse.Namespace) -> int:
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    resolve_started = time.monotonic()
+    addresses = resolve_addresses(args.host, args.port)
+    dns_ms = (time.monotonic() - resolve_started) * 1000
+    if level >= 1:
+        print("=== Listener ===")
+        print(f"Host            : {args.host}")
+        print(f"Port            : {args.port}")
+        print(f"Connect timeout : {args.connect_timeout} sec")
+        print(f"Overall timeout : {args.timeout} sec")
+        print(f"Resolved count  : {len(addresses)}")
+        if level >= 2:
+            shown = addresses[:args.debug_rows]
+            print(f"Addresses shown : {len(shown)}")
+            for family, address in shown:
+                print(f"  {family_name(family):4s}  {address}")
+            if len(addresses) > args.debug_rows:
+                print(f"  ... {len(addresses)-args.debug_rows} additional addresses omitted")
+        if level >= 3:
+            print(f"DNS lookup time : {dns_ms:.1f} ms")
+        print("\nAttempting TCP connection...")
+    started=time.monotonic()
+    try:
+        with socket.create_connection((args.host,args.port),timeout=args.connect_timeout) as sock:
+            local=sock.getsockname(); remote=sock.getpeername(); fam=sock.family
+    except OSError as exc:
+        if level>=1: print("TCP connection failed.\n")
+        die(CRITICAL,f"listener TCP check failed for {args.host}:{args.port}: {exc}")
+    elapsed_ms=(time.monotonic()-started)*1000
+    if level>=1:
+        print("TCP connection established.")
+        if level>=2:
+            print(f"Local socket    : {local[0]}:{local[1]}")
+            print(f"Remote socket   : {remote[0]}:{remote[1]}")
+            print(f"Address family  : {family_name(fam)}")
+        print(f"Connect time    : {elapsed_ms:.1f} ms\n")
+    print(f"ORACLE OK - listener TCP port reachable at {args.host}:{args.port} in {elapsed_ms:.1f} ms | 'listener_time'={elapsed_ms:.1f}ms;;;;")
+    return OK
+
+def connection_params(args: argparse.Namespace) -> oracledb.ConnectParams:
+    return oracledb.ConnectParams(
+        host=args.host,
+        port=args.port,
+        service_name=args.service,
+        tcp_connect_timeout=args.connect_timeout,
+    )
+
+
+def connect_check(args: argparse.Namespace) -> int:
+    level=max(effective_debug_level(args),1 if args.verbose else 0)
+    resolve_started=time.monotonic()
+    addresses=resolve_addresses(args.host,args.port)
+    dns_ms=(time.monotonic()-resolve_started)*1000
+    if level>=1:
+        print("=== Oracle Connection ===")
+        print(f"Host            : {args.host}")
+        print(f"Port            : {args.port}")
+        print(f"Service         : {args.service}")
+        print(f"Username        : {args.username}")
+        print(f"Password source : {password_source(args)}")
+        print(f"Connect timeout : {args.connect_timeout} sec")
+        print(f"Overall timeout : {args.timeout} sec")
+        if level>=2:
+            shown=addresses[:args.debug_rows]
+            print(f"Resolved count  : {len(addresses)}")
+            print(f"Addresses shown : {len(shown)}")
+            for family,address in shown:
+                print(f"  {family_name(family):4s}  {address}")
+            if len(addresses)>args.debug_rows:
+                print(f"  ... {len(addresses)-args.debug_rows} additional addresses omitted")
+        if level>=3:
+            print(f"DNS lookup time : {dns_ms:.1f} ms")
+            print(f"Driver          : python-oracledb {oracledb.__version__}")
+            print(f"Driver mode     : {'Thin' if oracledb.is_thin_mode() else 'Thick'}")
+        print("\nConnecting and authenticating...")
+    started=time.monotonic()
+    try:
+        with oracledb.connect(user=args.username,password=read_password(args),params=connection_params(args)) as connection:
+            connected_ms=(time.monotonic()-started)*1000
+            connection.call_timeout=args.timeout*1000
+            if level>=1:
+                print("Oracle connection established.")
+                print("Running validation query: SELECT 1 FROM dual")
+            qstart=time.monotonic()
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1 FROM dual")
+                row=cursor.fetchone(); query_ms=(time.monotonic()-qstart)*1000
+                if not row or row[0]!=1:
+                    die(CRITICAL,"Oracle connect validation query returned an unexpected result")
+                details=None
+                if level>=2:
+                    cursor.execute("""SELECT SYS_CONTEXT('USERENV','DB_NAME'), SYS_CONTEXT('USERENV','INSTANCE_NAME'), SYS_CONTEXT('USERENV','SERVER_HOST'), SYS_CONTEXT('USERENV','SESSION_USER'), SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual""")
+                    details=cursor.fetchone()
+            if level>=1:
+                print("Validation query returned: 1")
+                if level>=2 and details:
+                    print("\n=== Database Session ===")
+                    print(f"Database name   : {details[0]}")
+                    print(f"Instance name   : {details[1]}")
+                    print(f"Server host     : {details[2]}")
+                    print(f"Session user    : {details[3]}")
+                    print(f"Current schema  : {details[4]}")
+                    print(f"DB version      : {getattr(connection,'version','unknown')}")
+                if level>=3:
+                    print("\n=== Timing ===")
+                    print(f"DNS lookup      : {dns_ms:.1f} ms")
+                    print(f"Connect/auth    : {connected_ms:.1f} ms")
+                    print(f"Validation SQL  : {query_ms:.1f} ms")
+                print()
+    except oracledb.Error as exc:
+        error_obj=exc.args[0] if exc.args else exc
+        message=getattr(error_obj,'message',str(error_obj)).strip()
+        if level>=1: print("Oracle connection or validation failed.\n")
+        die(CRITICAL,f"Oracle connect check failed: {message}")
+    elapsed_ms=(time.monotonic()-started)*1000
+    print(f"ORACLE OK - connected to {args.host}:{args.port}/{args.service} in {elapsed_ms:.1f} ms | 'connect_time'={elapsed_ms:.1f}ms;;;;")
+    return OK
+
+def oracle_error_message(exc: oracledb.Error) -> str:
+    error_obj = exc.args[0] if exc.args else exc
+    return getattr(error_obj, "message", str(error_obj)).strip()
+
+
+def metric_status(value: decimal.Decimal, warning: str, critical: str) -> int:
+    if range_alerts(value, critical):
+        return CRITICAL
+    if range_alerts(value, warning):
+        return WARNING
+    return OK
+
+
+
+
+def resource_limit_check(
+    args: argparse.Namespace,
+    resource_name: str,
+    label: str,
+    perf_prefix: str,
+    default_warning: str = "80",
+    default_critical: str = "90",
+) -> int:
+    """Check utilization of one V$RESOURCE_LIMIT resource."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or default_warning
+    critical = args.critical or default_critical
+    query = """
+        SELECT current_utilization, max_utilization, limit_value
+        FROM v$resource_limit
+        WHERE resource_name = :resource_name
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(
+            user=args.username,
+            password=read_password(args),
+            params=connection_params(args),
+        ) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query.replace(':resource_name', f"'{resource_name}'"))
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle {label.lower()} check failed: {oracle_error_message(exc)}")
+
+    if not row:
+        die(UNKNOWN, f"{label.lower()} resource-limit data was not returned")
+
+    current = parse_number(row[0])
+    highwater = parse_number(row[1])
+    try:
+        limit_value = parse_number(row[2])
+    except Exception:
+        die(UNKNOWN, f"{label.lower()} LIMIT_VALUE is not numeric")
+
+    if limit_value <= 0:
+        die(UNKNOWN, f"{label.lower()} LIMIT_VALUE is zero or unlimited")
+
+    current_pct = current * 100 / limit_value
+    highwater_pct = highwater * 100 / limit_value
+    status = metric_status(current_pct, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+
+    if level >= 1:
+        print(f"=== {label} Resource Limit ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Current          : {format_decimal(current)}")
+            print(f"Limit            : {format_decimal(limit_value)}")
+            print(f"Current percent  : {current_pct:.2f}%")
+            print(f"High-water       : {format_decimal(highwater)}")
+            print(f"High-water pct   : {highwater_pct:.2f}%")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$resource_limit")
+            print(f"Resource name    : {resource_name}")
+        print()
+
+    current_text = format_decimal(current)
+    limit_text = format_decimal(limit_value)
+    current_pct_text = format_decimal(current_pct)
+    highwater_text = format_decimal(highwater)
+    highwater_pct_text = format_decimal(highwater_pct)
+
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {label.lower()} {current_text} of "
+        f"{limit_text} used ({current_pct_text}%); high-water "
+        f"{highwater_text} ({highwater_pct_text}%) | "
+        f"'{perf_prefix}_used'={current_text};;;0;{limit_text} "
+        f"'{perf_prefix}_used_pct'={current_pct_text}%;{warning};{critical};0;100 "
+        f"'{perf_prefix}_highwater'={highwater_text};;;0;{limit_text} "
+        f"'{perf_prefix}_highwater_pct'={highwater_pct_text}%;;;0;100"
+    )
+    return status
+
+
+def sessions_check(args: argparse.Namespace) -> int:
+    return resource_limit_check(args, "sessions", "Sessions", "sessions")
+
+
+def processes_check(args: argparse.Namespace) -> int:
+    return resource_limit_check(args, "processes", "Processes", "processes")
+
+
+def transactions_check(args: argparse.Namespace) -> int:
+    return resource_limit_check(args, "transactions", "Transactions", "transactions")
+
+
+def blocking_check(args: argparse.Namespace) -> int:
+    """Check sessions currently blocked by another Oracle session."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "5"
+    query = """
+        SELECT
+            COUNT(*) AS blocked_sessions,
+            COUNT(DISTINCT blocking_instance || ':' || blocking_session) AS blockers,
+            NVL(MAX(seconds_in_wait), 0) AS longest_wait_seconds
+        FROM v$session
+        WHERE blocking_session_status = 'VALID'
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(
+            user=args.username,
+            password=read_password(args),
+            params=connection_params(args),
+        ) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle blocking check failed: {oracle_error_message(exc)}")
+
+    if not row:
+        die(UNKNOWN, "blocking-session data was not returned")
+
+    blocked = parse_number(row[0])
+    blockers = parse_number(row[1])
+    longest_wait = parse_number(row[2])
+    status = metric_status(blocked, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+
+    if level >= 1:
+        print("=== Blocking Sessions ===")
+        print(f"Host            : {args.host}")
+        print(f"Service         : {args.service}")
+        print(f"Username        : {args.username}")
+        print(f"Password source : {password_source(args)}")
+        print(f"Warning range   : {warning}")
+        print(f"Critical range  : {critical}")
+        if level >= 2:
+            print(f"Blocked sessions: {format_decimal(blocked)}")
+            print(f"Distinct blockers: {format_decimal(blockers)}")
+            print(f"Longest wait    : {format_decimal(longest_wait)} sec")
+        if level >= 3:
+            print(f"Elapsed         : {elapsed_ms:.1f} ms")
+            print("SQL source      : v$session")
+        print()
+
+    blocked_text = format_decimal(blocked)
+    blockers_text = format_decimal(blockers)
+    longest_text = format_decimal(longest_wait)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {blocked_text} blocked session(s), "
+        f"{blockers_text} blocker(s), longest wait {longest_text}s | "
+        f"'blocked_sessions'={blocked_text};{warning};{critical};0; "
+        f"'blocking_sessions'={blockers_text};;;0; "
+        f"'longest_blocking_wait'={longest_text}s;;;0;"
+    )
+    return status
+
+
+def locks_check(args: argparse.Namespace) -> int:
+    """Check outstanding Oracle lock requests."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "5"
+    query = """
+        SELECT
+            COUNT(*) AS waiting_locks,
+            NVL(MAX(ctime), 0) AS longest_wait_seconds
+        FROM v$lock
+        WHERE request > 0
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(
+            user=args.username,
+            password=read_password(args),
+            params=connection_params(args),
+        ) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle locks check failed: {oracle_error_message(exc)}")
+
+    if not row:
+        die(UNKNOWN, "lock-request data was not returned")
+
+    waiting = parse_number(row[0])
+    longest_wait = parse_number(row[1])
+    status = metric_status(waiting, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+
+    if level >= 1:
+        print("=== Waiting Locks ===")
+        print(f"Host            : {args.host}")
+        print(f"Service         : {args.service}")
+        print(f"Username        : {args.username}")
+        print(f"Password source : {password_source(args)}")
+        print(f"Warning range   : {warning}")
+        print(f"Critical range  : {critical}")
+        if level >= 2:
+            print(f"Waiting locks   : {format_decimal(waiting)}")
+            print(f"Longest wait    : {format_decimal(longest_wait)} sec")
+        if level >= 3:
+            print(f"Elapsed         : {elapsed_ms:.1f} ms")
+            print("SQL source      : v$lock")
+        print()
+
+    waiting_text = format_decimal(waiting)
+    longest_text = format_decimal(longest_wait)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {waiting_text} outstanding lock request(s), "
+        f"longest wait {longest_text}s | "
+        f"'waiting_locks'={waiting_text};{warning};{critical};0; "
+        f"'longest_lock_wait'={longest_text}s;;;0;"
+    )
+    return status
+
+
+def archive_check(args: argparse.Namespace) -> int:
+    """Check active Oracle archive destinations for runtime errors."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(*) AS active_destinations,
+            SUM(CASE WHEN status = 'VALID' AND error IS NULL THEN 1 ELSE 0 END) AS valid_destinations,
+            SUM(CASE WHEN error IS NOT NULL OR status = 'ERROR' THEN 1 ELSE 0 END) AS error_destinations
+        FROM v$archive_dest_status
+        WHERE status NOT IN ('INACTIVE', 'DEFERRED')
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(
+            user=args.username,
+            password=read_password(args),
+            params=connection_params(args),
+        ) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle archive check failed: {oracle_error_message(exc)}")
+
+    if not row:
+        die(UNKNOWN, "archive destination data was not returned")
+
+    active = parse_number(row[0] or 0)
+    valid = parse_number(row[1] or 0)
+    errors = parse_number(row[2] or 0)
+    status = metric_status(errors, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+
+    if level >= 1:
+        print("=== Archive Destinations ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Active destinations: {format_decimal(active)}")
+            print(f"Valid destinations : {format_decimal(valid)}")
+            print(f"Error destinations : {format_decimal(errors)}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$archive_dest_status")
+        print()
+
+    active_text = format_decimal(active)
+    valid_text = format_decimal(valid)
+    errors_text = format_decimal(errors)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {errors_text} archive destination error(s); "
+        f"{valid_text} valid of {active_text} active | "
+        f"'archive_dest_errors'={errors_text};{warning};{critical};0; "
+        f"'archive_dest_valid'={valid_text};;;0; "
+        f"'archive_dest_active'={active_text};;;0;"
+    )
+    return status
+
+
+def flash_recovery_check(args: argparse.Namespace) -> int:
+    """Check Oracle fast recovery area utilization."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "80"
+    critical = args.critical or "90"
+    query = """
+        SELECT
+            name,
+            space_limit,
+            space_used,
+            space_reclaimable,
+            number_of_files
+        FROM v$recovery_file_dest
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(
+            user=args.username,
+            password=read_password(args),
+            params=connection_params(args),
+        ) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle fast recovery area check failed: {oracle_error_message(exc)}")
+
+    if not row or not row[0] or not row[1]:
+        die(UNKNOWN, "fast recovery area is not configured")
+
+    name = str(row[0])
+    limit_bytes = parse_number(row[1])
+    used_bytes = parse_number(row[2] or 0)
+    reclaimable_bytes = parse_number(row[3] or 0)
+    files = parse_number(row[4] or 0)
+
+    if limit_bytes <= 0:
+        die(UNKNOWN, "fast recovery area has an invalid or zero space limit")
+
+    used_pct = used_bytes * 100 / limit_bytes
+    reclaimable_pct = reclaimable_bytes * 100 / limit_bytes
+    status = metric_status(used_pct, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+
+    mib = 1024 * 1024
+    limit_mib = limit_bytes / mib
+    used_mib = used_bytes / mib
+    reclaimable_mib = reclaimable_bytes / mib
+
+    if level >= 1:
+        print("=== Fast Recovery Area ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Destination      : {name}")
+            print(f"Used             : {used_mib:.2f} MiB ({used_pct:.2f}%)")
+            print(f"Limit            : {limit_mib:.2f} MiB")
+            print(f"Reclaimable      : {reclaimable_mib:.2f} MiB ({reclaimable_pct:.2f}%)")
+            print(f"Files            : {format_decimal(files)}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$recovery_file_dest")
+        print()
+
+    used_pct_text = format_decimal(used_pct)
+    files_text = format_decimal(files)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - FRA {used_pct_text}% used "
+        f"({used_mib:.2f} MiB of {limit_mib:.2f} MiB), "
+        f"{reclaimable_mib:.2f} MiB reclaimable, {files_text} file(s) | "
+        f"'fra_used_pct'={used_pct_text}%;{warning};{critical};0;100 "
+        f"'fra_used'={used_mib:.2f}MiB;;;0;{limit_mib:.2f} "
+        f"'fra_reclaimable'={reclaimable_mib:.2f}MiB;;;0;{limit_mib:.2f} "
+        f"'fra_files'={files_text};;;0;"
+    )
+    return status
+
+
+def pga_check(args: argparse.Namespace) -> int:
+    """Check current PGA allocation against the aggregate PGA target."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "80"
+    critical = args.critical or "100"
+    query = """
+        SELECT
+            MAX(CASE WHEN name = 'total PGA allocated' THEN value END),
+            MAX(CASE WHEN name = 'maximum PGA allocated' THEN value END),
+            MAX(CASE WHEN name = 'aggregate PGA target parameter' THEN value END),
+            MAX(CASE WHEN name = 'over allocation count' THEN value END)
+        FROM v$pgastat
+        WHERE name IN (
+            'total PGA allocated',
+            'maximum PGA allocated',
+            'aggregate PGA target parameter',
+            'over allocation count'
+        )
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args),
+                              params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle PGA check failed: {oracle_error_message(exc)}")
+    if not row or row[0] is None or row[2] is None:
+        die(UNKNOWN, "PGA statistics were not returned")
+    allocated = parse_number(row[0])
+    maximum = parse_number(row[1] or 0)
+    target = parse_number(row[2])
+    overalloc = parse_number(row[3] or 0)
+    if target <= 0:
+        die(UNKNOWN, "aggregate PGA target is zero or unavailable")
+    pct = (allocated / target * 100).quantize(decimal.Decimal("0.01"))
+    maximum_pct = (maximum / target * 100).quantize(decimal.Decimal("0.01"))
+    status = metric_status(pct, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    mib = decimal.Decimal(1024 * 1024)
+    alloc_mib, max_mib, target_mib = allocated/mib, maximum/mib, target/mib
+    if level >= 1:
+        print("=== PGA Utilization ===")
+        print(f"Host            : {args.host}")
+        print(f"Service         : {args.service}")
+        print(f"Username        : {args.username}")
+        print(f"Password source : {password_source(args)}")
+        print(f"Warning range   : {warning}")
+        print(f"Critical range  : {critical}")
+        if level >= 2:
+            print(f"Allocated       : {alloc_mib:.2f} MiB ({format_decimal(pct)}%)")
+            print(f"Target          : {target_mib:.2f} MiB")
+            print(f"Maximum         : {max_mib:.2f} MiB ({format_decimal(maximum_pct)}%)")
+            print(f"Over allocations: {format_decimal(overalloc)}")
+        if level >= 3:
+            print(f"Elapsed         : {elapsed_ms:.1f} ms")
+            print("SQL source      : v$pgastat")
+        print()
+    pct_text = format_decimal(pct)
+    max_pct_text = format_decimal(maximum_pct)
+    overalloc_text = format_decimal(overalloc)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - PGA {pct_text}% of target "
+        f"({alloc_mib:.2f} MiB of {target_mib:.2f} MiB), maximum {max_pct_text}%, "
+        f"over allocations {overalloc_text} | "
+        f"'pga_used_pct'={pct_text}%;{warning};{critical};0; "
+        f"'pga_allocated'={alloc_mib:.2f}MiB;;;0;{target_mib:.2f} "
+        f"'pga_maximum'={max_mib:.2f}MiB;;;0; "
+        f"'pga_over_allocations'={overalloc_text};;;0;"
+    )
+    return status
+
+
+def sga_check(args: argparse.Namespace) -> int:
+    """Check aggregate free memory reported by V$SGASTAT."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "10:"
+    critical = args.critical or "5:"
+    query = """
+        SELECT
+            SUM(bytes) AS total_bytes,
+            SUM(CASE WHEN LOWER(name) = 'free memory' THEN bytes ELSE 0 END) AS free_bytes
+        FROM v$sgastat
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args),
+                              params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle SGA check failed: {oracle_error_message(exc)}")
+    if not row or row[0] is None:
+        die(UNKNOWN, "SGA statistics were not returned")
+    total = parse_number(row[0])
+    free = parse_number(row[1] or 0)
+    if total <= 0:
+        die(UNKNOWN, "SGA total size is zero or unavailable")
+    used = total - free
+    free_pct = (free / total * 100).quantize(decimal.Decimal("0.01"))
+    used_pct = (used / total * 100).quantize(decimal.Decimal("0.01"))
+    status = metric_status(free_pct, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    mib = decimal.Decimal(1024 * 1024)
+    total_mib, free_mib, used_mib = total/mib, free/mib, used/mib
+    if level >= 1:
+        print("=== SGA Free Memory ===")
+        print(f"Host            : {args.host}")
+        print(f"Service         : {args.service}")
+        print(f"Username        : {args.username}")
+        print(f"Password source : {password_source(args)}")
+        print(f"Warning range   : {warning}")
+        print(f"Critical range  : {critical}")
+        if level >= 2:
+            print(f"Free            : {free_mib:.2f} MiB ({format_decimal(free_pct)}%)")
+            print(f"Used            : {used_mib:.2f} MiB ({format_decimal(used_pct)}%)")
+            print(f"Total           : {total_mib:.2f} MiB")
+        if level >= 3:
+            print(f"Elapsed         : {elapsed_ms:.1f} ms")
+            print("SQL source      : v$sgastat")
+        print()
+    free_pct_text = format_decimal(free_pct)
+    used_pct_text = format_decimal(used_pct)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - SGA free {free_pct_text}% "
+        f"({free_mib:.2f} MiB of {total_mib:.2f} MiB); used {used_pct_text}% | "
+        f"'sga_free_pct'={free_pct_text}%;{warning};{critical};0;100 "
+        f"'sga_used_pct'={used_pct_text}%;;;0;100 "
+        f"'sga_free'={free_mib:.2f}MiB;;;0;{total_mib:.2f} "
+        f"'sga_used'={used_mib:.2f}MiB;;;0;{total_mib:.2f}"
+    )
+    return status
+
+
+def backup_check(args: argparse.Namespace) -> int:
+    """Check age of the most recent successful RMAN backup job."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "24"
+    critical = args.critical or "48"
+    query = """
+        SELECT
+            NVL((SYSDATE - MAX(CASE WHEN status LIKE 'COMPLETED%' THEN end_time END)) * 24, 999999),
+            SUM(CASE WHEN start_time >= SYSDATE - 1 AND status NOT LIKE 'COMPLETED%' THEN 1 ELSE 0 END),
+            MAX(CASE WHEN status LIKE 'COMPLETED%' THEN end_time END)
+        FROM v$rman_backup_job_details
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle backup check failed: {oracle_error_message(exc)}")
+
+    if not row:
+        die(UNKNOWN, "RMAN backup job data was not returned")
+
+    age_hours = parse_number(row[0])
+    failed_24h = parse_number(row[1] or 0)
+    last_completed = row[2]
+    status = metric_status(age_hours, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    age_text = format_decimal(age_hours)
+    failed_text = format_decimal(failed_24h)
+    completed_text = last_completed.strftime("%Y-%m-%d %H:%M:%S") if hasattr(last_completed, "strftime") else (str(last_completed) if last_completed else "never")
+
+    if level >= 1:
+        print("=== RMAN Backup ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Last successful  : {completed_text}")
+            print(f"Backup age       : {age_text} hours")
+            print(f"Failed jobs/24h  : {failed_text}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$rman_backup_job_details")
+        print()
+
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - last successful RMAN backup {age_text}h ago "
+        f"({completed_text}); {failed_text} failed/incomplete job(s) in 24h | "
+        f"'backup_age'={age_text}h;{warning};{critical};0; "
+        f"'backup_failed_24h'={failed_text};;;0;"
+    )
+    return status
+
+
+def invalid_objects_check(args: argparse.Namespace) -> int:
+    """Count invalid Oracle objects, excluding recycle-bin objects."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "10"
+    query = """
+        SELECT
+            COUNT(*) AS invalid_objects,
+            COUNT(DISTINCT owner) AS affected_owners
+        FROM dba_objects
+        WHERE status = 'INVALID'
+          AND object_name NOT LIKE 'BIN$%'
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle invalid objects check failed: {oracle_error_message(exc)}")
+
+    if not row:
+        die(UNKNOWN, "invalid object data was not returned")
+
+    invalid = parse_number(row[0] or 0)
+    owners = parse_number(row[1] or 0)
+    status = metric_status(invalid, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    invalid_text = format_decimal(invalid)
+    owners_text = format_decimal(owners)
+
+    if level >= 1:
+        print("=== Invalid Objects ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Invalid objects  : {invalid_text}")
+            print(f"Affected owners  : {owners_text}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : dba_objects")
+        print()
+
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {invalid_text} invalid object(s) across "
+        f"{owners_text} owner(s) | 'invalid_objects'={invalid_text};{warning};{critical};0; "
+        f"'invalid_object_owners'={owners_text};;;0;"
+    )
+    return status
+
+
+def dataguard_check(args: argparse.Namespace) -> int:
+    """Check Data Guard database role, open mode, and reported lag."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "300"
+    critical = args.critical or "900"
+    database_query = """
+        SELECT database_role, open_mode, switchover_status, protection_mode
+        FROM v$database
+    """
+    lag_query = """
+        SELECT name, value
+        FROM v$dataguard_stats
+        WHERE name IN ('transport lag', 'apply lag')
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(database_query)
+                db_row = cursor.fetchone()
+                cursor.execute(lag_query)
+                lag_rows = cursor.fetchall()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle Data Guard check failed: {oracle_error_message(exc)}")
+
+    if not db_row:
+        die(UNKNOWN, "database role data was not returned")
+
+    role = str(db_row[0] or "UNKNOWN")
+    open_mode = str(db_row[1] or "UNKNOWN")
+    switchover = str(db_row[2] or "UNKNOWN")
+    protection = str(db_row[3] or "UNKNOWN")
+    lags = {str(name).lower(): interval_seconds(value) for name, value in (lag_rows or [])}
+    transport = max(lags.get("transport lag", decimal.Decimal(0)), decimal.Decimal(0))
+    apply_lag = max(lags.get("apply lag", decimal.Decimal(0)), decimal.Decimal(0))
+    worst_lag = max(transport, apply_lag)
+
+    standby = "STANDBY" in role.upper()
+    status = metric_status(worst_lag, warning, critical) if standby else OK
+    # A physical standby should normally be mounted or open read-only.
+    if standby and not (open_mode.upper().startswith("MOUNTED") or open_mode.upper().startswith("READ ONLY")):
+        status = CRITICAL
+
+    elapsed_ms = (time.monotonic() - started) * 1000
+    transport_text = format_decimal(transport)
+    apply_text = format_decimal(apply_lag)
+    worst_text = format_decimal(worst_lag)
+
+    if level >= 1:
+        print("=== Data Guard ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Database role    : {role}")
+            print(f"Open mode        : {open_mode}")
+            print(f"Switchover status: {switchover}")
+            print(f"Protection mode  : {protection}")
+            print(f"Transport lag    : {transport_text} sec")
+            print(f"Apply lag        : {apply_text} sec")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL sources      : v$database, v$dataguard_stats")
+        print()
+
+    if standby:
+        print(
+            f"ORACLE {STATUS_TEXT[status]} - Data Guard {role}, {open_mode}; "
+            f"transport lag {transport_text}s, apply lag {apply_text}s; "
+            f"switchover {switchover} | "
+            f"'dataguard_lag'={worst_text}s;{warning};{critical};0; "
+            f"'transport_lag'={transport_text}s;;;0; "
+            f"'apply_lag'={apply_text}s;;;0;"
+        )
+    else:
+        print(
+            f"ORACLE {STATUS_TEXT[status]} - database role {role}, {open_mode}; "
+            f"protection {protection}; switchover {switchover}"
+        )
+    return status
+
+
+def wait_events_check(args: argparse.Namespace) -> int:
+    """Check user sessions currently waiting on non-idle wait events."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "5"
+    critical = args.critical or "20"
+    query = """
+        SELECT
+            COUNT(*) AS waiting_sessions,
+            NVL(MAX(seconds_in_wait), 0) AS longest_wait_seconds,
+            COUNT(DISTINCT event) AS distinct_events,
+            NVL(MAX(event) KEEP (DENSE_RANK FIRST ORDER BY event_count DESC), 'none') AS top_event
+        FROM (
+            SELECT
+                event,
+                seconds_in_wait,
+                COUNT(*) OVER (PARTITION BY event) AS event_count
+            FROM v$session
+            WHERE type = 'USER'
+              AND state = 'WAITING'
+              AND wait_class <> 'Idle'
+        )
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle wait events check failed: {oracle_error_message(exc)}")
+
+    if not row:
+        die(UNKNOWN, "wait-event data was not returned")
+
+    waiting = parse_number(row[0] or 0)
+    longest = parse_number(row[1] or 0)
+    distinct = parse_number(row[2] or 0)
+    top_event = display_value(row[3] or "none")
+    status = metric_status(waiting, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    waiting_text = format_decimal(waiting)
+    longest_text = format_decimal(longest)
+    distinct_text = format_decimal(distinct)
+
+    if level >= 1:
+        print("=== Wait Events ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Waiting sessions : {waiting_text}")
+            print(f"Distinct events  : {distinct_text}")
+            print(f"Longest wait     : {longest_text} sec")
+            print(f"Top event        : {top_event}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$session")
+        print()
+
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {waiting_text} user session(s) waiting on "
+        f"{distinct_text} non-idle event(s); longest {longest_text}s; top event {top_event} | "
+        f"'waiting_sessions'={waiting_text};{warning};{critical};0; "
+        f"'longest_wait'={longest_text}s;;;0; "
+        f"'distinct_wait_events'={distinct_text};;;0;"
+    )
+    return status
+
+
+def asm_check(args: argparse.Namespace) -> int:
+    """Check Oracle ASM disk-group capacity and disk health."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "80"
+    critical = args.critical or "90"
+    query = """
+        SELECT
+            name,
+            total_mb,
+            free_mb,
+            usable_file_mb,
+            offline_disks,
+            state,
+            type
+        FROM v$asm_diskgroup_stat
+        ORDER BY name
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(
+            user=args.username,
+            password=read_password(args),
+            params=connection_params(args),
+        ) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                rows = cursor.fetchall()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle ASM check failed: {oracle_error_message(exc)}")
+
+    if not rows:
+        die(UNKNOWN, "no ASM disk groups were returned")
+
+    groups = []
+    max_used_pct = decimal.Decimal(0)
+    total_offline = decimal.Decimal(0)
+    unhealthy = []
+    for row in rows:
+        name = str(row[0])
+        total_mb = parse_number(row[1] or 0)
+        free_mb = parse_number(row[2] or 0)
+        usable_mb = parse_number(row[3] or 0)
+        offline = parse_number(row[4] or 0)
+        state = str(row[5] or "UNKNOWN")
+        redundancy = str(row[6] or "UNKNOWN")
+        if total_mb <= 0:
+            used_pct = decimal.Decimal(0)
+        else:
+            used_pct = (total_mb - free_mb) * 100 / total_mb
+        max_used_pct = max(max_used_pct, used_pct)
+        total_offline += offline
+        if state.upper() not in ("MOUNTED", "CONNECTED"):
+            unhealthy.append(f"{name}:{state}")
+        groups.append((name, total_mb, free_mb, usable_mb, offline, state, redundancy, used_pct))
+
+    status = metric_status(max_used_pct, warning, critical)
+    if total_offline > 0 or unhealthy:
+        status = CRITICAL
+    elapsed_ms = (time.monotonic() - started) * 1000
+
+    if level >= 1:
+        print("=== ASM Disk Groups ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            for group in groups:
+                name, total_mb, free_mb, usable_mb, offline, state, redundancy, used_pct = group
+                print(
+                    f"{name}: {format_decimal(used_pct)}% used, "
+                    f"{format_decimal(free_mb)} MiB free, "
+                    f"{format_decimal(usable_mb)} MiB usable, "
+                    f"offline={format_decimal(offline)}, state={state}, type={redundancy}"
+                )
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$asm_diskgroup_stat")
+        print()
+
+    summaries = [
+        f"{name} {format_decimal(used_pct)}%"
+        for name, _, _, _, _, _, _, used_pct in groups
+    ]
+    detail = ", ".join(summaries)
+    if total_offline > 0:
+        detail += f"; {format_decimal(total_offline)} offline disk(s)"
+    if unhealthy:
+        detail += "; unhealthy " + ",".join(unhealthy)
+
+    perf = []
+    for name, total_mb, free_mb, usable_mb, offline, _, _, used_pct in groups:
+        label = safe_perf_label(name.lower())
+        perf.extend((
+            f"'{label}_used_pct'={format_decimal(used_pct)}%;{warning};{critical};0;100",
+            f"'{label}_free'={format_decimal(free_mb)}MiB;;;0;{format_decimal(total_mb)}",
+            f"'{label}_usable'={format_decimal(usable_mb)}MiB;;;0;{format_decimal(total_mb)}",
+            f"'{label}_offline_disks'={format_decimal(offline)};;;0;",
+        ))
+
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {len(groups)} ASM disk group(s); {detail} | "
+        + " ".join(perf)
+    )
+    return status
+
+
+def temp_check(args: argparse.Namespace) -> int:
+    """Check temporary tablespace utilization."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "80"
+    critical = args.critical or "90"
+    query = """
+        SELECT tablespace_name,
+               NVL(SUM(bytes_used), 0) AS used_bytes,
+               NVL(SUM(bytes_free), 0) AS free_bytes
+        FROM v$temp_space_header
+        GROUP BY tablespace_name
+        ORDER BY tablespace_name
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                rows = cursor.fetchall()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle temp check failed: {oracle_error_message(exc)}")
+    if not rows:
+        die(UNKNOWN, "no temporary tablespace data was returned")
+
+    spaces = []
+    max_pct = decimal.Decimal(0)
+    for row in rows:
+        name = str(row[0])
+        used = parse_number(row[1] or 0)
+        free = parse_number(row[2] or 0)
+        total = used + free
+        pct = decimal.Decimal(0) if total <= 0 else used * 100 / total
+        max_pct = max(max_pct, pct)
+        spaces.append((name, used, free, total, pct))
+    status = metric_status(max_pct, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+
+    if level >= 1:
+        print("=== Temporary Tablespaces ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            for name, used, free, total, pct in spaces:
+                print(f"{name}: {format_decimal(pct)}% used, {format_decimal(used/1048576)} MiB used, {format_decimal(free/1048576)} MiB free")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$temp_space_header")
+        print()
+
+    summary = ", ".join(f"{name} {format_decimal(pct)}%" for name, _, _, _, pct in spaces)
+    perf=[]
+    for name, used, free, total, pct in spaces:
+        label=safe_perf_label(name.lower())
+        perf += [
+            f"'{label}_temp_used_pct'={format_decimal(pct)}%;{warning};{critical};0;100",
+            f"'{label}_temp_used'={format_decimal(used/1048576)}MiB;;;0;{format_decimal(total/1048576)}",
+            f"'{label}_temp_free'={format_decimal(free/1048576)}MiB;;;0;{format_decimal(total/1048576)}",
+        ]
+    print(f"ORACLE {STATUS_TEXT[status]} - {len(spaces)} temporary tablespace(s); {summary} | " + " ".join(perf))
+    return status
+
+
+def undo_check(args: argparse.Namespace) -> int:
+    """Check non-reusable UNDO utilization and tuned retention."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "80"
+    critical = args.critical or "90"
+    query = """
+        WITH retention AS (
+            SELECT NVL(MAX(tuned_undoretention), 0) AS tuned_retention
+            FROM v$undostat
+            WHERE begin_time >= SYSDATE - (1/24)
+        )
+        SELECT e.tablespace_name,
+               NVL(SUM(CASE WHEN e.status = 'ACTIVE' THEN e.bytes ELSE 0 END), 0) active_bytes,
+               NVL(SUM(CASE WHEN e.status = 'UNEXPIRED' THEN e.bytes ELSE 0 END), 0) unexpired_bytes,
+               NVL(SUM(CASE WHEN e.status = 'EXPIRED' THEN e.bytes ELSE 0 END), 0) expired_bytes,
+               r.tuned_retention
+        FROM dba_undo_extents e CROSS JOIN retention r
+        GROUP BY e.tablespace_name, r.tuned_retention
+        ORDER BY e.tablespace_name
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                rows = cursor.fetchall()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle undo check failed: {oracle_error_message(exc)}")
+    if not rows:
+        die(UNKNOWN, "no UNDO tablespace data was returned")
+
+    spaces=[]
+    max_pct=decimal.Decimal(0)
+    for row in rows:
+        name=str(row[0])
+        active=parse_number(row[1] or 0)
+        unexpired=parse_number(row[2] or 0)
+        expired=parse_number(row[3] or 0)
+        retention=parse_number(row[4] or 0)
+        total=active+unexpired+expired
+        used=active+unexpired
+        pct=decimal.Decimal(0) if total <= 0 else used*100/total
+        max_pct=max(max_pct,pct)
+        spaces.append((name,active,unexpired,expired,total,pct,retention))
+    status=metric_status(max_pct,warning,critical)
+    elapsed_ms=(time.monotonic()-started)*1000
+
+    if level >= 1:
+        print("=== UNDO Tablespaces ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            for name,active,unexpired,expired,total,pct,retention in spaces:
+                print(f"{name}: {format_decimal(pct)}% non-reusable, active={format_decimal(active/1048576)} MiB, unexpired={format_decimal(unexpired/1048576)} MiB, expired={format_decimal(expired/1048576)} MiB, tuned retention={format_decimal(retention)}s")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL sources      : dba_undo_extents, v$undostat")
+        print()
+
+    summary=", ".join(f"{name} {format_decimal(pct)}%" for name,_,_,_,_,pct,_ in spaces)
+    perf=[]
+    for name,active,unexpired,expired,total,pct,retention in spaces:
+        label=safe_perf_label(name.lower())
+        perf += [
+            f"'{label}_undo_used_pct'={format_decimal(pct)}%;{warning};{critical};0;100",
+            f"'{label}_undo_active'={format_decimal(active/1048576)}MiB;;;0;{format_decimal(total/1048576)}",
+            f"'{label}_undo_unexpired'={format_decimal(unexpired/1048576)}MiB;;;0;{format_decimal(total/1048576)}",
+            f"'{label}_undo_expired'={format_decimal(expired/1048576)}MiB;;;0;{format_decimal(total/1048576)}",
+            f"'{label}_undo_retention'={format_decimal(retention)}s;;;0;",
+        ]
+    print(f"ORACLE {STATUS_TEXT[status]} - {len(spaces)} UNDO tablespace(s); {summary} non-reusable | " + " ".join(perf))
+    return status
+
+
+def instance_check(args: argparse.Namespace) -> int:
+    """Check Oracle instance and database availability state."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    query = """
+        SELECT
+            i.instance_name,
+            i.status,
+            i.database_status,
+            i.logins,
+            i.startup_time,
+            d.name,
+            d.database_role,
+            d.open_mode,
+            d.log_mode,
+            d.flashback_on
+        FROM v$instance i
+        CROSS JOIN v$database d
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle instance check failed: {oracle_error_message(exc)}")
+
+    if not row:
+        die(UNKNOWN, "instance data was not returned")
+
+    instance_name, instance_status, database_status, logins, startup_time, database_name, role, open_mode, log_mode, flashback = row
+    instance_status = str(instance_status or "UNKNOWN").upper()
+    database_status = str(database_status or "UNKNOWN").upper()
+    logins = str(logins or "UNKNOWN").upper()
+    role = str(role or "UNKNOWN").upper()
+    open_mode = str(open_mode or "UNKNOWN").upper()
+    log_mode = str(log_mode or "UNKNOWN").upper()
+    flashback = str(flashback or "UNKNOWN").upper()
+
+    problems = []
+    if instance_status != "OPEN":
+        problems.append(f"instance status {instance_status}")
+    if database_status != "ACTIVE":
+        problems.append(f"database status {database_status}")
+    if logins != "ALLOWED":
+        problems.append(f"logins {logins}")
+    acceptable_open_modes = {"READ WRITE", "READ ONLY", "READ ONLY WITH APPLY"}
+    if open_mode not in acceptable_open_modes:
+        problems.append(f"open mode {open_mode}")
+    status = CRITICAL if problems else OK
+    elapsed_ms = (time.monotonic() - started) * 1000
+    startup_text = startup_time.strftime("%Y-%m-%d %H:%M:%S") if hasattr(startup_time, "strftime") else str(startup_time)
+
+    if level >= 1:
+        print("=== Oracle Instance ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        if level >= 2:
+            print(f"Instance         : {instance_name}")
+            print(f"Instance status  : {instance_status}")
+            print(f"Database         : {database_name}")
+            print(f"Database status  : {database_status}")
+            print(f"Role             : {role}")
+            print(f"Open mode        : {open_mode}")
+            print(f"Logins           : {logins}")
+            print(f"Log mode         : {log_mode}")
+            print(f"Flashback        : {flashback}")
+            print(f"Startup time     : {startup_text}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL sources      : v$instance, v$database")
+        print()
+
+    detail = "; ".join(problems) if problems else f"{role}, {open_mode}, logins {logins}"
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - instance {instance_name} {instance_status}; "
+        f"database {database_name} {detail}; {log_mode}; flashback {flashback} | "
+        f"'instance_up'=1;;;0;1"
+    )
+    return status
+
+
+def jobs_check(args: argparse.Namespace) -> int:
+    """Check Oracle Scheduler failures and summarize job state."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "5"
+    query = """
+        SELECT
+            (SELECT COUNT(*)
+               FROM dba_scheduler_job_run_details
+              WHERE log_date >= SYSTIMESTAMP - INTERVAL '24' HOUR
+                AND status NOT IN ('SUCCEEDED', 'STOPPED')) AS failed_24h,
+            (SELECT COUNT(*) FROM dba_scheduler_jobs WHERE state = 'RUNNING') AS running_jobs,
+            (SELECT COUNT(*) FROM dba_scheduler_jobs WHERE enabled = 'FALSE') AS disabled_jobs,
+            (SELECT COUNT(*) FROM dba_scheduler_jobs WHERE failure_count > 0) AS jobs_with_failures,
+            (SELECT MAX(actual_start_date)
+               FROM dba_scheduler_job_run_details
+              WHERE status = 'SUCCEEDED') AS last_success
+        FROM dual
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle Scheduler jobs check failed: {oracle_error_message(exc)}")
+
+    if not row:
+        die(UNKNOWN, "Scheduler job data was not returned")
+
+    failed_24h = parse_number(row[0] or 0)
+    running = parse_number(row[1] or 0)
+    disabled = parse_number(row[2] or 0)
+    jobs_with_failures = parse_number(row[3] or 0)
+    last_success = row[4]
+    status = metric_status(failed_24h, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    failed_text = format_decimal(failed_24h)
+    running_text = format_decimal(running)
+    disabled_text = format_decimal(disabled)
+    failure_jobs_text = format_decimal(jobs_with_failures)
+    success_text = last_success.strftime("%Y-%m-%d %H:%M:%S") if hasattr(last_success, "strftime") else (str(last_success) if last_success else "never")
+
+    if level >= 1:
+        print("=== Oracle Scheduler Jobs ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Failed runs/24h  : {failed_text}")
+            print(f"Running jobs     : {running_text}")
+            print(f"Disabled jobs    : {disabled_text}")
+            print(f"Jobs w/failures  : {failure_jobs_text}")
+            print(f"Last success     : {success_text}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL sources      : dba_scheduler_jobs, dba_scheduler_job_run_details")
+        print()
+
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {failed_text} failed Scheduler run(s) in 24h; "
+        f"{running_text} running, {disabled_text} disabled, {failure_jobs_text} job(s) with failures; "
+        f"last success {success_text} | "
+        f"'scheduler_failed_24h'={failed_text};{warning};{critical};0; "
+        f"'scheduler_running'={running_text};;;0; "
+        f"'scheduler_disabled'={disabled_text};;;0; "
+        f"'scheduler_jobs_with_failures'={failure_jobs_text};;;0;"
+    )
+    return status
+
+
+def alerts_check(args: argparse.Namespace) -> int:
+    """Count recent Oracle ORA/TNS messages from the diagnostic alert log."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "5"
+    query = """
+        SELECT COUNT(*) AS alert_count,
+               MAX(originating_timestamp) AS latest_timestamp,
+               MAX(message_text) KEEP (DENSE_RANK LAST ORDER BY originating_timestamp) AS latest_message
+          FROM v$diag_alert_ext
+         WHERE originating_timestamp >= SYSTIMESTAMP - INTERVAL '1' HOUR
+           AND REGEXP_LIKE(message_text, '(ORA|TNS)-[0-9]{5}', 'i')
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle alert-log check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle alert-log data was not returned")
+    count = parse_number(row[0] or 0)
+    latest_time = row[1]
+    latest_message = " ".join(str(row[2] or "none").split())
+    if len(latest_message) > 160:
+        latest_message = latest_message[:157] + "..."
+    latest_text = latest_time.strftime("%Y-%m-%d %H:%M:%S") if hasattr(latest_time, "strftime") else (str(latest_time) if latest_time else "none")
+    status = metric_status(count, warning, critical)
+    elapsed_ms = (time.monotonic()-started)*1000
+    count_text = format_decimal(count)
+    if level >= 1:
+        print("=== Oracle Diagnostic Alerts ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Alerts in 1h     : {count_text}")
+            print(f"Latest time      : {latest_text}")
+            print(f"Latest message   : {latest_message}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$diag_alert_ext")
+        print()
+    detail = f"; latest {latest_text}: {latest_message}" if count else ""
+    print(f"ORACLE {STATUS_TEXT[status]} - {count_text} ORA/TNS alert message(s) in 1h{detail} | 'oracle_alerts_1h'={count_text};{warning};{critical};0;")
+    return status
+
+
+def redo_check(args: argparse.Namespace) -> int:
+    """Check recent redo log-switch frequency and report redo generation rate."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "6"
+    critical = args.critical or "12"
+    query = """
+        SELECT
+          NVL((SELECT MAX(value) FROM v$sysmetric
+                WHERE metric_name = 'Redo Generated Per Sec' AND group_id = 2), 0) AS redo_bytes_per_sec,
+          (SELECT COUNT(*) FROM v$log_history
+            WHERE first_time >= SYSDATE - (1/24)) AS switches_1h,
+          (SELECT COUNT(*) FROM v$log WHERE status = 'CURRENT') AS current_logs,
+          NVL((SELECT SUM(bytes) FROM v$log), 0) AS total_log_bytes
+        FROM dual
+    """
+    started=time.monotonic()
+    try:
+        with oracledb.connect(user=args.username,password=read_password(args),params=connection_params(args)) as connection:
+            connection.call_timeout=args.timeout*1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row=cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle redo check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN,"Oracle redo data was not returned")
+    redo_bps=parse_number(row[0] or 0); switches=parse_number(row[1] or 0); current=parse_number(row[2] or 0); total_bytes=parse_number(row[3] or 0)
+    redo_mbps=redo_bps/1024/1024; total_mb=total_bytes/1024/1024
+    status=metric_status(switches,warning,critical)
+    elapsed_ms=(time.monotonic()-started)*1000
+    sw=format_decimal(switches); rate=format_decimal(redo_mbps); cur=format_decimal(current); total=format_decimal(total_mb)
+    if level >= 1:
+        print("=== Oracle Redo ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Log switches/1h  : {sw}")
+            print(f"Redo rate        : {rate} MiB/s")
+            print(f"Current logs     : {cur}")
+            print(f"Total log size   : {total} MiB")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL sources      : v$sysmetric, v$log_history, v$log")
+        print()
+    print(f"ORACLE {STATUS_TEXT[status]} - {sw} redo log switch(es) in 1h; redo {rate} MiB/s; {cur} current log(s), {total} MiB configured | 'redo_switches_1h'={sw};{warning};{critical};0; 'redo_mib_per_sec'={rate}MiB;;;0; 'redo_current_logs'={cur};;;0; 'redo_log_size'={total}MiB;;;0;")
+    return status
+
+
+def io_check(args: argparse.Namespace) -> int:
+    """Check aggregate Oracle file I/O latency and throughput."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "20"
+    critical = args.critical or "50"
+    query = """
+        SELECT
+          NVL(SUM(small_read_reqs + large_read_reqs), 0) AS read_reqs,
+          NVL(SUM(small_write_reqs + large_write_reqs), 0) AS write_reqs,
+          NVL(SUM(small_read_megabytes + large_read_megabytes), 0) AS read_mb,
+          NVL(SUM(small_write_megabytes + large_write_megabytes), 0) AS write_mb,
+          NVL(SUM(small_read_servicetime + large_read_servicetime), 0) AS read_service_ms,
+          NVL(SUM(small_write_servicetime + large_write_servicetime), 0) AS write_service_ms
+        FROM v$iostat_file
+        WHERE filetype_name NOT IN ('Control File', 'Other')
+    """
+    started=time.monotonic()
+    try:
+        with oracledb.connect(user=args.username,password=read_password(args),params=connection_params(args)) as connection:
+            connection.call_timeout=args.timeout*1000
+            with connection.cursor() as cursor:
+                cursor.execute(query); row=cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle I/O check failed: {oracle_error_message(exc)}")
+    if not row: die(UNKNOWN,"Oracle I/O data was not returned")
+    rr,wr,rmb,wmb,rsvc,wsvc=[parse_number(v or 0) for v in row]
+    rlat=rsvc/rr if rr else 0; wlat=wsvc/wr if wr else 0; worst=max(rlat,wlat)
+    status=metric_status(worst,warning,critical)
+    elapsed=(time.monotonic()-started)*1000
+    vals=[format_decimal(x) for x in (rlat,wlat,rmb,wmb,rr,wr)]
+    rlat_t,wlat_t,rmb_t,wmb_t,rr_t,wr_t=vals
+    if level>=1:
+        print("=== Oracle File I/O ==="); print(f"Host             : {args.host}"); print(f"Service          : {args.service}")
+        print(f"Warning range    : {warning}"); print(f"Critical range   : {critical}")
+        if level>=2:
+            print(f"Read latency     : {rlat_t} ms"); print(f"Write latency    : {wlat_t} ms")
+            print(f"Read volume      : {rmb_t} MiB"); print(f"Write volume     : {wmb_t} MiB")
+        if level>=3: print(f"Elapsed          : {elapsed:.1f} ms\nSQL source       : v$iostat_file")
+        print()
+    print(f"ORACLE {STATUS_TEXT[status]} - file I/O read latency {rlat_t} ms, write latency {wlat_t} ms; cumulative read {rmb_t} MiB, write {wmb_t} MiB | 'io_read_latency'={rlat_t}ms;{warning};{critical};0; 'io_write_latency'={wlat_t}ms;{warning};{critical};0; 'io_read_mib'={rmb_t}MiB;;;0; 'io_write_mib'={wmb_t}MiB;;;0; 'io_read_requests'={rr_t};;;0; 'io_write_requests'={wr_t};;;0;")
+    return status
+
+
+def rac_check(args: argparse.Namespace) -> int:
+    """Check Oracle RAC instance health and report active service placement."""
+    level=max(effective_debug_level(args),1 if args.verbose else 0)
+    warning=args.warning or "0"; critical=args.critical or "1"
+    query="""
+      SELECT
+        (SELECT COUNT(*) FROM gv$instance) AS instances,
+        (SELECT COUNT(*) FROM gv$instance WHERE status='OPEN' AND database_status='ACTIVE' AND logins='ALLOWED') AS healthy,
+        (SELECT COUNT(DISTINCT host_name) FROM gv$instance) AS hosts,
+        (SELECT COUNT(DISTINCT name) FROM gv$active_services WHERE name NOT LIKE 'SYS$%') AS services,
+        (SELECT LISTAGG(instance_name || ':' || status, ', ') WITHIN GROUP (ORDER BY inst_id) FROM gv$instance) AS summary
+      FROM dual
+    """
+    started=time.monotonic()
+    try:
+        with oracledb.connect(user=args.username,password=read_password(args),params=connection_params(args)) as connection:
+            connection.call_timeout=args.timeout*1000
+            with connection.cursor() as cursor: cursor.execute(query); row=cursor.fetchone()
+    except oracledb.Error as exc: die(CRITICAL,f"Oracle RAC check failed: {oracle_error_message(exc)}")
+    if not row: die(UNKNOWN,"Oracle RAC data was not returned")
+    total,healthy,hosts,services=[parse_number(v or 0) for v in row[:4]]; summary=" ".join(str(row[4] or 'none').split())
+    unhealthy=max(total-healthy,0); status=metric_status(unhealthy,warning,critical)
+    elapsed=(time.monotonic()-started)*1000
+    total_t,healthy_t,hosts_t,services_t,unhealthy_t=[format_decimal(x) for x in (total,healthy,hosts,services,unhealthy)]
+    if level>=1:
+        print("=== Oracle RAC ==="); print(f"Host             : {args.host}"); print(f"Service          : {args.service}")
+        print(f"Warning range    : {warning}"); print(f"Critical range   : {critical}")
+        if level>=2: print(f"Instances        : {total_t}\nHealthy          : {healthy_t}\nHosts            : {hosts_t}\nActive services  : {services_t}\nSummary          : {summary}")
+        if level>=3: print(f"Elapsed          : {elapsed:.1f} ms\nSQL sources      : gv$instance, gv$active_services")
+        print()
+    print(f"ORACLE {STATUS_TEXT[status]} - RAC {healthy_t}/{total_t} instance(s) healthy across {hosts_t} host(s); {services_t} active service(s); {summary} | 'rac_instances'={total_t};;;0; 'rac_healthy_instances'={healthy_t};;;0;{total_t} 'rac_unhealthy_instances'={unhealthy_t};{warning};{critical};0;{total_t} 'rac_hosts'={hosts_t};;;0; 'rac_services'={services_t};;;0;")
+    return status
+
+
+def services_check(args: argparse.Namespace) -> int:
+    """Check configured Oracle services for blocked registrations."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(*) AS service_count,
+            SUM(CASE WHEN blocked = 'YES' THEN 1 ELSE 0 END) AS blocked_count,
+            LISTAGG(name || CASE WHEN blocked = 'YES' THEN ':BLOCKED' ELSE ':OK' END, ', ')
+                WITHIN GROUP (ORDER BY name) AS service_summary
+        FROM v$services
+        WHERE name NOT IN ('SYS$BACKGROUND', 'SYS$USERS')
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle services check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle service data was not returned")
+
+    total = parse_number(row[0] or 0)
+    blocked = parse_number(row[1] or 0)
+    summary = display_value(row[2] or "none")
+    status = metric_status(blocked, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    total_t = format_decimal(total)
+    blocked_t = format_decimal(blocked)
+
+    if level >= 1:
+        print("=== Oracle Services ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Configured       : {total_t}")
+            print(f"Blocked          : {blocked_t}")
+            print(f"Summary          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$services")
+        print()
+
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {total_t} configured service(s); "
+        f"{blocked_t} blocked; {summary} | "
+        f"'oracle_services'={total_t};;;0; "
+        f"'blocked_services'={blocked_t};{warning};{critical};0;{total_t}"
+    )
+    return status
+
+
+def asm_rebalance_check(args: argparse.Namespace) -> int:
+    """Check active ASM rebalance operations and operation errors."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(*) AS operation_count,
+            SUM(CASE WHEN error_code IS NOT NULL OR state = 'ERROR' THEN 1 ELSE 0 END) AS error_count,
+            NVL(MAX(est_minutes), 0) AS maximum_estimated_minutes,
+            NVL(MAX(power), 0) AS maximum_power,
+            LISTAGG(operation || ':' || state, ', ')
+                WITHIN GROUP (ORDER BY group_number, operation) AS operation_summary
+        FROM v$asm_operation
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle ASM rebalance check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "ASM operation data was not returned")
+
+    operations = parse_number(row[0] or 0)
+    errors = parse_number(row[1] or 0)
+    est_minutes = parse_number(row[2] or 0)
+    max_power = parse_number(row[3] or 0)
+    summary = display_value(row[4] or "none")
+    status = metric_status(errors, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    op_t = format_decimal(operations)
+    err_t = format_decimal(errors)
+    est_t = format_decimal(est_minutes)
+    power_t = format_decimal(max_power)
+
+    if level >= 1:
+        print("=== ASM Rebalance Operations ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Operations       : {op_t}")
+            print(f"Errors           : {err_t}")
+            print(f"Maximum ETA      : {est_t} min")
+            print(f"Maximum power    : {power_t}")
+            print(f"Summary          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$asm_operation")
+        print()
+
+    detail = "no active ASM operation" if operations == 0 else f"{op_t} active operation(s): {summary}"
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {detail}; {err_t} error(s); "
+        f"maximum ETA {est_t} min, power {power_t} | "
+        f"'asm_operations'={op_t};;;0; "
+        f"'asm_operation_errors'={err_t};{warning};{critical};0; "
+        f"'asm_rebalance_eta'={est_t}min;;;0; "
+        f"'asm_rebalance_power'={power_t};;;0;"
+    )
+    return status
+
+
+def datapump_check(args: argparse.Namespace) -> int:
+    """Check Oracle Data Pump jobs recorded in DBA_DATAPUMP_JOBS."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(*) AS total_jobs,
+            SUM(CASE WHEN state IN ('EXECUTING', 'DEFINING') THEN 1 ELSE 0 END) AS active_jobs,
+            SUM(CASE WHEN state = 'NOT RUNNING' THEN 1 ELSE 0 END) AS not_running_jobs,
+            LISTAGG(owner_name || '.' || job_name || ':' || state, ', ')
+                WITHIN GROUP (ORDER BY owner_name, job_name) AS job_summary
+        FROM dba_datapump_jobs
+        WHERE job_name NOT LIKE 'BIN$%'
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle Data Pump check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Data Pump job data was not returned")
+
+    total = parse_number(row[0] or 0)
+    active = parse_number(row[1] or 0)
+    not_running = parse_number(row[2] or 0)
+    summary = display_value(row[3] or "none")
+    status = metric_status(not_running, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    total_t, active_t, stale_t = map(format_decimal, (total, active, not_running))
+
+    if level >= 1:
+        print("=== Oracle Data Pump Jobs ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Total jobs       : {total_t}")
+            print(f"Active jobs      : {active_t}")
+            print(f"Not running      : {stale_t}")
+            print(f"Summary          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : dba_datapump_jobs")
+        print()
+
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {total_t} Data Pump job(s); "
+        f"{active_t} active, {stale_t} not running; {summary} | "
+        f"'datapump_jobs'={total_t};;;0; "
+        f"'datapump_active'={active_t};;;0;{total_t} "
+        f"'datapump_not_running'={stale_t};{warning};{critical};0;{total_t}"
+    )
+    return status
+
+
+def longops_check(args: argparse.Namespace) -> int:
+    """Check unfinished operations in V$SESSION_LONGOPS by elapsed minutes."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "60"
+    critical = args.critical or "240"
+    query = """
+        SELECT
+            COUNT(*) AS active_operations,
+            NVL(MAX(elapsed_seconds / 60), 0) AS maximum_elapsed_minutes,
+            NVL(MAX(time_remaining / 60), 0) AS maximum_remaining_minutes,
+            LISTAGG(opname || ':' || ROUND(sofar * 100 / NULLIF(totalwork, 0), 1) || '%', ', ')
+                WITHIN GROUP (ORDER BY elapsed_seconds DESC) AS operation_summary
+        FROM v$session_longops
+        WHERE totalwork > 0
+          AND sofar < totalwork
+          AND time_remaining > 0
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle long operation check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "long operation data was not returned")
+
+    active = parse_number(row[0] or 0)
+    elapsed = parse_number(row[1] or 0)
+    remaining = parse_number(row[2] or 0)
+    summary = display_value(row[3] or "none")
+    status = metric_status(elapsed, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    active_t, elapsed_t, remaining_t = map(format_decimal, (active, elapsed, remaining))
+
+    if level >= 1:
+        print("=== Oracle Long Operations ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Active operations: {active_t}")
+            print(f"Maximum elapsed  : {elapsed_t} min")
+            print(f"Maximum remaining: {remaining_t} min")
+            print(f"Summary          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$session_longops")
+        print()
+
+    detail = "no unfinished long operation" if active == 0 else f"{active_t} unfinished operation(s): {summary}"
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {detail}; maximum elapsed {elapsed_t} min, "
+        f"remaining {remaining_t} min | "
+        f"'longops_active'={active_t};;;0; "
+        f"'longops_elapsed_max'={elapsed_t}min;{warning};{critical};0; "
+        f"'longops_remaining_max'={remaining_t}min;;;0;"
+    )
+    return status
+
+
+def fra_files_check(args: argparse.Namespace) -> int:
+    """Check Fast Recovery Area usage by recovery file type."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "80"
+    critical = args.critical or "90"
+    query = """
+        SELECT
+            NVL(SUM(percent_space_used), 0) AS used_percent,
+            NVL(SUM(percent_space_reclaimable), 0) AS reclaimable_percent,
+            NVL(SUM(number_of_files), 0) AS number_of_files,
+            LISTAGG(
+                file_type || ':' || ROUND(percent_space_used, 1) || '%/' || number_of_files,
+                ', '
+            ) WITHIN GROUP (ORDER BY percent_space_used DESC) AS usage_summary
+        FROM v$recovery_area_usage
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle FRA file-usage check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "FRA file-usage data was not returned")
+
+    used = parse_number(row[0] or 0)
+    reclaimable = parse_number(row[1] or 0)
+    files = parse_number(row[2] or 0)
+    summary = display_value(row[3] or "none")
+    status = metric_status(used, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    used_t, reclaimable_t, files_t = map(format_decimal, (used, reclaimable, files))
+
+    if level >= 1:
+        print("=== Oracle FRA File Usage ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Used             : {used_t}%")
+            print(f"Reclaimable      : {reclaimable_t}%")
+            print(f"Files            : {files_t}")
+            print(f"Summary          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$recovery_area_usage")
+        print()
+
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - FRA files use {used_t}%; "
+        f"{reclaimable_t}% reclaimable across {files_t} file(s); {summary} | "
+        f"'fra_files_used_pct'={used_t}%;{warning};{critical};0;100 "
+        f"'fra_files_reclaimable_pct'={reclaimable_t}%;;;0;100 "
+        f"'fra_file_count'={files_t};;;0;"
+    )
+    return status
+
+
+def patches_check(args: argparse.Namespace) -> int:
+    """Check SQL patch registry for unsuccessful patch operations."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(DISTINCT patch_id) AS patch_count,
+            SUM(CASE WHEN status <> 'SUCCESS' THEN 1 ELSE 0 END) AS unsuccessful_actions,
+            TO_CHAR(MAX(action_time), 'YYYY-MM-DD HH24:MI:SS') AS latest_action_time,
+            MAX(description) KEEP (DENSE_RANK LAST ORDER BY action_time) AS latest_description,
+            MAX(status) KEEP (DENSE_RANK LAST ORDER BY action_time) AS latest_status
+        FROM dba_registry_sqlpatch
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle patch-registry check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle patch-registry data was not returned")
+
+    patch_count = parse_number(row[0] or 0)
+    unsuccessful = parse_number(row[1] or 0)
+    latest_time = display_value(row[2] or "none")
+    latest_description = display_value(row[3] or "none")
+    latest_status = display_value(row[4] or "none")
+    status = metric_status(unsuccessful, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    patch_t, unsuccessful_t = map(format_decimal, (patch_count, unsuccessful))
+
+    if level >= 1:
+        print("=== Oracle SQL Patch Registry ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Patch IDs        : {patch_t}")
+            print(f"Unsuccessful     : {unsuccessful_t}")
+            print(f"Latest action    : {latest_time}")
+            print(f"Latest status    : {latest_status}")
+            print(f"Latest patch     : {latest_description}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : dba_registry_sqlpatch")
+        print()
+
+    latest = (
+        "no SQL patch records" if patch_count == 0
+        else f"latest {latest_time} {latest_status}: {latest_description}"
+    )
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {patch_t} SQL patch ID(s); "
+        f"{unsuccessful_t} unsuccessful action(s); {latest} | "
+        f"'sql_patch_ids'={patch_t};;;0; "
+        f"'sql_patch_unsuccessful'={unsuccessful_t};{warning};{critical};0;"
+    )
+    return status
+
+
+def resource_manager_check(args: argparse.Namespace) -> int:
+    """Check current Oracle Resource Manager CPU waiters by consumer group."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "5"
+    query = """
+        SELECT
+            NVL(SUM(active_sessions), 0) AS active_sessions,
+            NVL(SUM(execution_waiters), 0) AS execution_waiters,
+            NVL(SUM(queue_length), 0) AS queue_length,
+            LISTAGG(
+                name || ':' || execution_waiters || ' waiting/' || active_sessions || ' active',
+                ', '
+            ) WITHIN GROUP (ORDER BY execution_waiters DESC, name) AS group_summary
+        FROM v$rsrc_consumer_group
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle Resource Manager check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle Resource Manager data was not returned")
+
+    active = parse_number(row[0] or 0)
+    waiters = parse_number(row[1] or 0)
+    queued = parse_number(row[2] or 0)
+    summary = display_value(row[3] or "no active consumer groups")
+    status = metric_status(waiters, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    active_t, waiters_t, queued_t = map(format_decimal, (active, waiters, queued))
+
+    if level >= 1:
+        print("=== Oracle Resource Manager ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Active sessions  : {active_t}")
+            print(f"Execution waiters: {waiters_t}")
+            print(f"Queue length     : {queued_t}")
+            print(f"Groups           : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$rsrc_consumer_group")
+        print()
+
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - Resource Manager {waiters_t} execution waiter(s), "
+        f"{queued_t} queued, {active_t} active; {summary} | "
+        f"'resource_manager_waiters'={waiters_t};{warning};{critical};0; "
+        f"'resource_manager_queued'={queued_t};;;0; "
+        f"'resource_manager_active'={active_t};;;0;"
+    )
+    return status
+
+
+def standby_apply_check(args: argparse.Namespace) -> int:
+    """Check physical-standby redo apply process state and apply lag."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "300"
+    critical = args.critical or "900"
+    database_query = "SELECT database_role, open_mode FROM v$database"
+    lag_query = """
+        SELECT name, value
+        FROM v$dataguard_stats
+        WHERE name IN ('transport lag', 'apply lag')
+    """
+    process_query = """
+        SELECT
+            COUNT(*) AS apply_processes,
+            SUM(CASE WHEN action IN ('APPLYING_LOG', 'WAIT_FOR_LOG') THEN 1 ELSE 0 END) AS healthy_processes,
+            LISTAGG(name || ':' || action, ', ') WITHIN GROUP (ORDER BY name, action) AS process_summary
+        FROM v$dataguard_process
+        WHERE role = 'recovery logmerger' OR name LIKE 'MRP%'
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(database_query)
+                db_row = cursor.fetchone()
+                cursor.execute(lag_query)
+                lag_rows = cursor.fetchall()
+                cursor.execute(process_query)
+                process_row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle standby apply check failed: {oracle_error_message(exc)}")
+    if not db_row:
+        die(UNKNOWN, "standby database role data was not returned")
+
+    role = display_value(db_row[0] or "UNKNOWN")
+    open_mode = display_value(db_row[1] or "UNKNOWN")
+    lags = {str(name).lower(): interval_seconds(value) for name, value in (lag_rows or [])}
+    transport = max(lags.get("transport lag", decimal.Decimal(0)), decimal.Decimal(0))
+    apply_lag = max(lags.get("apply lag", decimal.Decimal(0)), decimal.Decimal(0))
+    processes = parse_number((process_row or (0, 0, None))[0] or 0)
+    healthy = parse_number((process_row or (0, 0, None))[1] or 0)
+    summary = display_value((process_row or (0, 0, None))[2] or "no apply process")
+
+    standby = "PHYSICAL STANDBY" in role.upper()
+    status = metric_status(apply_lag, warning, critical) if standby else CRITICAL
+    if processes == 0 or healthy == 0:
+        status = CRITICAL
+
+    elapsed_ms = (time.monotonic() - started) * 1000
+    transport_t, apply_t, processes_t, healthy_t = map(format_decimal, (transport, apply_lag, processes, healthy))
+    if level >= 1:
+        print("=== Oracle Standby Apply ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Database role    : {role}")
+            print(f"Open mode        : {open_mode}")
+            print(f"Apply processes  : {processes_t}")
+            print(f"Healthy processes: {healthy_t}")
+            print(f"Process summary  : {summary}")
+            print(f"Transport lag    : {transport_t} sec")
+            print(f"Apply lag        : {apply_t} sec")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL sources      : v$database, v$dataguard_stats, v$dataguard_process")
+        print()
+
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - standby apply {role}, {open_mode}; "
+        f"{healthy_t}/{processes_t} apply process(es) healthy; apply lag {apply_t}s, "
+        f"transport lag {transport_t}s; {summary} | "
+        f"'standby_apply_lag'={apply_t}s;{warning};{critical};0; "
+        f"'standby_transport_lag'={transport_t}s;;;0; "
+        f"'standby_apply_processes'={processes_t};;;0; "
+        f"'standby_apply_healthy'={healthy_t};;;0;"
+    )
+    return status
+
+
+
+def memory_check(args: argparse.Namespace) -> int:
+    """Check aggregate Oracle SGA and PGA allocation against configured limits."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "80"
+    critical = args.critical or "90"
+    sga_query = "SELECT NVL(SUM(value), 0) FROM v$sga"
+    pga_query = """
+        SELECT
+            NVL(MAX(CASE WHEN name = 'total PGA allocated' THEN value END), 0),
+            NVL(MAX(CASE WHEN name = 'aggregate PGA target parameter' THEN value END), 0),
+            NVL(MAX(CASE WHEN name = 'maximum PGA allocated' THEN value END), 0)
+        FROM v$pgastat
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(sga_query)
+                sga_row = cursor.fetchone()
+                cursor.execute(pga_query)
+                pga_row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle memory check failed: {oracle_error_message(exc)}")
+    if not sga_row or not pga_row:
+        die(UNKNOWN, "Oracle memory data was not returned")
+
+    sga_bytes = parse_number(sga_row[0] or 0)
+    pga_bytes = parse_number(pga_row[0] or 0)
+    pga_target = parse_number(pga_row[1] or 0)
+    pga_max = parse_number(pga_row[2] or 0)
+    pga_pct = (pga_bytes * 100 / pga_target) if pga_target > 0 else decimal.Decimal(0)
+    status = metric_status(pga_pct, warning, critical)
+    mib = decimal.Decimal(1024 * 1024)
+    sga_mib, pga_mib, target_mib, max_mib = (x / mib for x in (sga_bytes, pga_bytes, pga_target, pga_max))
+    vals = list(map(format_decimal, (sga_mib, pga_mib, target_mib, max_mib, pga_pct)))
+    sga_t, pga_t, target_t, max_t, pct_t = vals
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Oracle Memory ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"SGA allocated    : {sga_t} MiB")
+            print(f"PGA allocated    : {pga_t} MiB")
+            print(f"PGA target       : {target_t} MiB")
+            print(f"PGA maximum      : {max_t} MiB")
+            print(f"PGA target use   : {pct_t}%")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL sources      : v$sga, v$pgastat")
+        print()
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - SGA {sga_t} MiB; PGA {pga_t}/{target_t} MiB "
+        f"({pct_t}% of target), maximum {max_t} MiB | "
+        f"'sga_allocated'={sga_t}MiB;;;0; "
+        f"'pga_allocated'={pga_t}MiB;;;0; "
+        f"'pga_target'={target_t}MiB;;;0; "
+        f"'pga_target_used_pct'={pct_t}%;{warning};{critical};0;100 "
+        f"'pga_maximum'={max_t}MiB;;;0;"
+    )
+    return status
+
+
+def fra_restore_points_check(args: argparse.Namespace) -> int:
+    """Check guaranteed restore points and their retained FRA storage."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(*) AS restore_points,
+            NVL(SUM(CASE WHEN guarantee_flashback_database = 'YES' THEN 1 ELSE 0 END), 0) AS guaranteed_points,
+            NVL(SUM(CASE WHEN guarantee_flashback_database = 'YES' THEN storage_size ELSE 0 END), 0) AS guaranteed_bytes,
+            LISTAGG(name || ':' || guarantee_flashback_database, ', ') WITHIN GROUP (ORDER BY time DESC) AS point_summary
+        FROM v$restore_point
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle FRA restore-point check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle restore-point data was not returned")
+    total = parse_number(row[0] or 0)
+    guaranteed = parse_number(row[1] or 0)
+    storage_mib = parse_number(row[2] or 0) / decimal.Decimal(1024 * 1024)
+    summary = display_value(row[3] or "no restore points")
+    status = metric_status(guaranteed, warning, critical)
+    total_t, guaranteed_t, storage_t = map(format_decimal, (total, guaranteed, storage_mib))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Oracle FRA Restore Points ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Restore points   : {total_t}")
+            print(f"Guaranteed       : {guaranteed_t}")
+            print(f"Retained storage : {storage_t} MiB")
+            print(f"Summary          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$restore_point")
+        print()
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {total_t} restore point(s); {guaranteed_t} guaranteed, "
+        f"retaining {storage_t} MiB; {summary} | "
+        f"'restore_points'={total_t};;;0; "
+        f"'guaranteed_restore_points'={guaranteed_t};{warning};{critical};0; "
+        f"'restore_point_storage'={storage_t}MiB;;;0;"
+    )
+    return status
+
+
+def password_expiry_check(args: argparse.Namespace) -> int:
+    """Check non-Oracle-maintained database accounts for password expiry."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "5"
+    query = """
+        SELECT
+            COUNT(*) AS monitored_users,
+            SUM(CASE WHEN account_status LIKE 'EXPIRED%' THEN 1 ELSE 0 END) AS expired_users,
+            SUM(CASE WHEN account_status = 'OPEN'
+                      AND expiry_date IS NOT NULL
+                      AND expiry_date >= SYSDATE
+                      AND expiry_date < SYSDATE + 30 THEN 1 ELSE 0 END) AS expiring_30d,
+            MIN(CASE WHEN account_status = 'OPEN' AND expiry_date IS NOT NULL
+                     THEN CEIL(expiry_date - SYSDATE) END) AS earliest_days,
+            LISTAGG(CASE
+                WHEN account_status LIKE 'EXPIRED%' THEN username || ':EXPIRED'
+                WHEN account_status = 'OPEN' AND expiry_date IS NOT NULL AND expiry_date < SYSDATE + 30
+                    THEN username || ':' || TO_CHAR(CEIL(expiry_date - SYSDATE)) || 'd'
+            END, ', ') WITHIN GROUP (ORDER BY expiry_date NULLS LAST, username) AS account_summary
+        FROM dba_users
+        WHERE oracle_maintained = 'N'
+          AND account_status NOT LIKE '%LOCKED%'
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle password-expiry check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle password-expiry data was not returned")
+
+    monitored = parse_number(row[0] or 0)
+    expired = parse_number(row[1] or 0)
+    expiring = parse_number(row[2] or 0)
+    earliest = None if row[3] is None else parse_number(row[3])
+    summary = display_value(row[4] or "none")
+    status = CRITICAL if expired > 0 else metric_status(expiring, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    monitored_t, expired_t, expiring_t = map(format_decimal, (monitored, expired, expiring))
+    earliest_t = "none" if earliest is None else format_decimal(earliest)
+
+    if level >= 1:
+        print("=== Password Expiry ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Monitored users  : {monitored_t}")
+            print(f"Expired users    : {expired_t}")
+            print(f"Expiring in 30d  : {expiring_t}")
+            print(f"Earliest expiry  : {earliest_t} days")
+            print(f"Accounts         : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : dba_users")
+        print()
+
+    detail = f"; {summary}" if summary != "none" else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {expired_t} expired account(s), "
+        f"{expiring_t} expiring within 30d across {monitored_t} monitored user(s); "
+        f"earliest expiry {earliest_t}d{detail} | "
+        f"'password_expired'={expired_t};;;0; "
+        f"'password_expiring_30d'={expiring_t};{warning};{critical};0; "
+        f"'password_earliest_days'={earliest_t if earliest is not None else 0}d;;;0;"
+    )
+    return status
+
+
+def unusable_indexes_check(args: argparse.Namespace) -> int:
+    """Count unusable indexes, index partitions, and subpartitions."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "10"
+    query = """
+        SELECT
+            COUNT(*) AS unusable_segments,
+            COUNT(DISTINCT owner) AS affected_owners,
+            LISTAGG(owner || '.' || object_name || object_suffix, ', ')
+                WITHIN GROUP (ORDER BY owner, object_name, object_suffix) AS object_summary
+        FROM (
+            SELECT owner, index_name AS object_name, '' AS object_suffix
+            FROM dba_indexes
+            WHERE status = 'UNUSABLE'
+              AND owner NOT IN ('SYS', 'SYSTEM')
+              AND index_name NOT LIKE 'BIN$%'
+            UNION ALL
+            SELECT index_owner AS owner, index_name AS object_name, ':' || partition_name AS object_suffix
+            FROM dba_ind_partitions
+            WHERE status = 'UNUSABLE'
+              AND index_owner NOT IN ('SYS', 'SYSTEM')
+            UNION ALL
+            SELECT index_owner AS owner, index_name AS object_name, ':' || subpartition_name AS object_suffix
+            FROM dba_ind_subpartitions
+            WHERE status = 'UNUSABLE'
+              AND index_owner NOT IN ('SYS', 'SYSTEM')
+        )
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle unusable-index check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle unusable-index data was not returned")
+
+    unusable = parse_number(row[0] or 0)
+    owners = parse_number(row[1] or 0)
+    summary = display_value(row[2] or "none")
+    status = metric_status(unusable, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    unusable_t, owners_t = map(format_decimal, (unusable, owners))
+
+    if level >= 1:
+        print("=== Unusable Indexes ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Unusable items   : {unusable_t}")
+            print(f"Affected owners  : {owners_t}")
+            print(f"Indexes          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL sources      : dba_indexes, dba_ind_partitions, dba_ind_subpartitions")
+        print()
+
+    detail = f"; {summary}" if summary != "none" else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {unusable_t} unusable index item(s) across "
+        f"{owners_t} owner(s){detail} | "
+        f"'unusable_indexes'={unusable_t};{warning};{critical};0; "
+        f"'unusable_index_owners'={owners_t};;;0;"
+    )
+    return status
+
+
+def datafile_status_check(args: argparse.Namespace) -> int:
+    """Check database datafiles for offline or recovery-required states."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(*) AS total_files,
+            SUM(CASE WHEN d.status NOT IN ('ONLINE', 'SYSTEM') THEN 1 ELSE 0 END) AS unhealthy_files,
+            SUM(CASE WHEN r.file# IS NOT NULL THEN 1 ELSE 0 END) AS recovery_files,
+            LISTAGG(CASE WHEN d.status NOT IN ('ONLINE', 'SYSTEM') OR r.file# IS NOT NULL
+                         THEN d.name || ':' || d.status ||
+                              CASE WHEN r.file# IS NOT NULL THEN ':RECOVERY' END END, ', ')
+                WITHIN GROUP (ORDER BY d.file#) AS file_summary
+        FROM v$datafile d
+        LEFT JOIN v$recover_file r ON r.file# = d.file#
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle datafile-status check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle datafile status data was not returned")
+    total = parse_number(row[0] or 0)
+    unhealthy = parse_number(row[1] or 0)
+    recovery = parse_number(row[2] or 0)
+    summary = display_value(row[3] or "none")
+    affected = max(unhealthy, recovery)
+    status = metric_status(affected, warning, critical)
+    total_t, unhealthy_t, recovery_t, affected_t = map(format_decimal, (total, unhealthy, recovery, affected))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Datafile Status ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Total files      : {total_t}")
+            print(f"Unhealthy files  : {unhealthy_t}")
+            print(f"Recovery files   : {recovery_t}")
+            print(f"Files            : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL sources      : v$datafile, v$recover_file")
+        print()
+    detail = f"; {summary}" if summary != "none" else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {affected_t} affected datafile(s) across {total_t} file(s); "
+        f"{unhealthy_t} non-online, {recovery_t} requiring recovery{detail} | "
+        f"'datafiles_affected'={affected_t};{warning};{critical};0;{total_t} "
+        f"'datafiles_unhealthy'={unhealthy_t};;;0;{total_t} "
+        f"'datafiles_recovery'={recovery_t};;;0;{total_t}"
+    )
+    return status
+
+
+def stale_statistics_check(args: argparse.Namespace) -> int:
+    """Count application tables with stale or missing optimizer statistics."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "100"
+    query = """
+        SELECT
+            COUNT(*) AS monitored_tables,
+            SUM(CASE WHEN stale_stats = 'YES' THEN 1 ELSE 0 END) AS stale_tables,
+            SUM(CASE WHEN last_analyzed IS NULL THEN 1 ELSE 0 END) AS missing_tables,
+            LISTAGG(CASE WHEN stale_stats = 'YES' OR last_analyzed IS NULL
+                         THEN owner || '.' || table_name ||
+                              CASE WHEN last_analyzed IS NULL THEN ':MISSING' ELSE ':STALE' END END, ', ')
+                WITHIN GROUP (ORDER BY owner, table_name) AS table_summary
+        FROM dba_tab_statistics
+        WHERE object_type = 'TABLE'
+          AND partition_name IS NULL
+          AND owner NOT IN ('SYS', 'SYSTEM')
+          AND owner NOT LIKE 'APEX_%'
+          AND owner NOT LIKE 'FLOWS_%'
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle stale-statistics check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle optimizer-statistics data was not returned")
+    monitored = parse_number(row[0] or 0)
+    stale = parse_number(row[1] or 0)
+    missing = parse_number(row[2] or 0)
+    affected = stale + missing
+    summary = display_value(row[3] or "none")
+    status = metric_status(affected, warning, critical)
+    monitored_t, stale_t, missing_t, affected_t = map(format_decimal, (monitored, stale, missing, affected))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Stale Statistics ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Monitored tables : {monitored_t}")
+            print(f"Stale statistics : {stale_t}")
+            print(f"Missing stats    : {missing_t}")
+            print(f"Tables           : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : dba_tab_statistics")
+        print()
+    detail = f"; {summary}" if summary != "none" else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {affected_t} table(s) with stale or missing statistics "
+        f"across {monitored_t} monitored table(s); {stale_t} stale, {missing_t} missing{detail} | "
+        f"'statistics_affected'={affected_t};{warning};{critical};0;{monitored_t} "
+        f"'statistics_stale'={stale_t};;;0;{monitored_t} "
+        f"'statistics_missing'={missing_t};;;0;{monitored_t}"
+    )
+    return status
+
+
+def dictionary_errors_check(args: argparse.Namespace) -> int:
+    """Check Oracle database components for non-VALID registry states."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(*) AS total_components,
+            SUM(CASE WHEN status <> 'VALID' THEN 1 ELSE 0 END) AS invalid_components,
+            LISTAGG(CASE WHEN status <> 'VALID'
+                         THEN comp_id || ':' || status END, ', ')
+                WITHIN GROUP (ORDER BY comp_id) AS component_summary
+        FROM dba_registry
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle dictionary-component check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle component registry data was not returned")
+    total = parse_number(row[0] or 0)
+    invalid = parse_number(row[1] or 0)
+    summary = display_value(row[2] or "none")
+    status = metric_status(invalid, warning, critical)
+    total_t, invalid_t = map(format_decimal, (total, invalid))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Dictionary Components ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Components       : {total_t}")
+            print(f"Non-VALID        : {invalid_t}")
+            print(f"Affected         : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : dba_registry")
+        print()
+    detail = f"; {summary}" if summary != "none" else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {invalid_t} non-VALID database component(s) "
+        f"across {total_t} registered component(s){detail} | "
+        f"'dictionary_components_invalid'={invalid_t};{warning};{critical};0;{total_t} "
+        f"'dictionary_components_total'={total_t};;;0;"
+    )
+    return status
+
+
+def segment_growth_check(args: argparse.Namespace) -> int:
+    """Check 24-hour segment growth using licensed AWR history views."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "1024"
+    critical = args.critical or "10240"
+    query = """
+        WITH growth AS (
+            SELECT o.owner, o.object_name, o.subobject_name,
+                   SUM(s.space_used_delta) / 1048576 AS growth_mb
+            FROM dba_hist_seg_stat s
+            JOIN dba_hist_snapshot sn
+              ON sn.snap_id = s.snap_id
+             AND sn.dbid = s.dbid
+             AND sn.instance_number = s.instance_number
+            JOIN dba_objects o
+              ON o.object_id = s.obj#
+            WHERE sn.end_interval_time >= SYSTIMESTAMP - INTERVAL '24' HOUR
+              AND o.owner NOT IN ('SYS', 'SYSTEM')
+            GROUP BY o.owner, o.object_name, o.subobject_name
+        ), ranked AS (
+            SELECT owner, object_name, subobject_name, growth_mb,
+                   ROW_NUMBER() OVER (ORDER BY growth_mb DESC) AS rn
+            FROM growth
+            WHERE growth_mb > 0
+        )
+        SELECT
+            COUNT(*) AS growing_segments,
+            NVL(SUM(growth_mb), 0) AS total_growth_mb,
+            NVL(MAX(growth_mb), 0) AS max_growth_mb,
+            LISTAGG(CASE WHEN rn <= 5 THEN owner || '.' || object_name ||
+                         CASE WHEN subobject_name IS NOT NULL THEN ':' || subobject_name END ||
+                         ':' || ROUND(growth_mb) || 'MiB' END, ', ')
+                WITHIN GROUP (ORDER BY rn) AS segment_summary
+        FROM ranked
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle segment-growth check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle segment-growth data was not returned")
+    growing = parse_number(row[0] or 0)
+    total_mb = parse_number(row[1] or 0)
+    maximum_mb = parse_number(row[2] or 0)
+    summary = display_value(row[3] or "none")
+    status = metric_status(maximum_mb, warning, critical)
+    growing_t, total_t, maximum_t = map(format_decimal, (growing, total_mb, maximum_mb))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Segment Growth ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning} MiB")
+        print(f"Critical range   : {critical} MiB")
+        if level >= 2:
+            print(f"Growing segments : {growing_t}")
+            print(f"Total growth     : {total_t} MiB")
+            print(f"Largest growth   : {maximum_t} MiB")
+            print(f"Top segments     : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL sources      : dba_hist_seg_stat, dba_hist_snapshot, dba_objects")
+        print()
+    detail = f"; {summary}" if summary != "none" else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {growing_t} segment(s) grew {total_t} MiB in 24h; "
+        f"largest growth {maximum_t} MiB{detail} | "
+        f"'segment_growth_max'={maximum_t}MiB;{warning};{critical};0; "
+        f"'segment_growth_total'={total_t}MiB;;;0; "
+        f"'segments_growing'={growing_t};;;0;"
+    )
+    return status
+
+
+def filesystem_check(args: argparse.Namespace) -> int:
+    """Check local filesystem utilization for explicitly supplied paths."""
+    warning = args.warning or "80"
+    critical = args.critical or "90"
+    results = []
+    failures = []
+    worst = decimal.Decimal(0)
+    for raw_path in args.path:
+        path = os.path.abspath(raw_path)
+        try:
+            st = os.statvfs(path)
+            total = decimal.Decimal(st.f_blocks * st.f_frsize)
+            available = decimal.Decimal(st.f_bavail * st.f_frsize)
+            used = total - available
+            used_pct = decimal.Decimal(0) if total <= 0 else used * 100 / total
+            worst = max(worst, used_pct)
+            results.append((path, total, available, used_pct))
+        except OSError as exc:
+            failures.append(f"{path}:{exc.strerror or exc}")
+
+    if not results and failures:
+        die(CRITICAL, "filesystem checks failed: " + ", ".join(failures))
+    status = metric_status(worst, warning, critical)
+    if failures:
+        status = CRITICAL
+    summaries = [f"{path} {format_decimal(pct)}%" for path, _, _, pct in results]
+    if failures:
+        summaries.append("failed " + ",".join(failures))
+    perf = []
+    for path, total, available, pct in results:
+        label = safe_perf_label(path.strip("/").replace("/", "_") or "root")
+        total_mib = total / (1024 * 1024)
+        avail_mib = available / (1024 * 1024)
+        perf.extend((
+            f"'{label}_used_pct'={format_decimal(pct)}%;{warning};{critical};0;100",
+            f"'{label}_available'={format_decimal(avail_mib)}MiB;;;0;{format_decimal(total_mib)}",
+        ))
+    print(f"ORACLE {STATUS_TEXT[status]} - {len(results)} filesystem path(s); " + ", ".join(summaries) + " | " + " ".join(perf))
+    return status
+
+
+def asm_disk_check(args: argparse.Namespace) -> int:
+    """Check individual ASM disk state and header health."""
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(*) AS disk_count,
+            SUM(CASE WHEN mount_status <> 'CACHED' OR header_status NOT IN ('MEMBER','FORMER')
+                     OR mode_status <> 'ONLINE' OR state <> 'NORMAL' THEN 1 ELSE 0 END) AS unhealthy_count,
+            LISTAGG(CASE WHEN mount_status <> 'CACHED' OR header_status NOT IN ('MEMBER','FORMER')
+                         OR mode_status <> 'ONLINE' OR state <> 'NORMAL'
+                         THEN name || ':' || mount_status || '/' || header_status || '/' || mode_status || '/' || state END, ', ')
+                WITHIN GROUP (ORDER BY name) AS unhealthy_detail
+        FROM v$asm_disk_stat
+    """
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle ASM disk check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "no ASM disk data was returned")
+    total = parse_number(row[0] or 0)
+    unhealthy = parse_number(row[1] or 0)
+    detail = str(row[2] or "")
+    status = metric_status(unhealthy, warning, critical)
+    summary = f"{format_decimal(unhealthy)} unhealthy ASM disk(s) across {format_decimal(total)} disk(s)"
+    if detail:
+        summary += f"; {detail}"
+    print(f"ORACLE {STATUS_TEXT[status]} - {summary} | 'asm_disks_unhealthy'={format_decimal(unhealthy)};{warning};{critical};0;{format_decimal(total)} 'asm_disks_total'={format_decimal(total)};;;0;")
+    return status
+
+
+
+def archive_dest_check(args: argparse.Namespace) -> int:
+    """Check each enabled archive destination for status or error conditions."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(*) AS enabled_destinations,
+            SUM(CASE WHEN status <> 'VALID' OR error IS NOT NULL THEN 1 ELSE 0 END) AS unhealthy_destinations,
+            LISTAGG(
+                'DEST' || dest_id || ':' || status ||
+                CASE WHEN error IS NOT NULL THEN ':' || REPLACE(error, ',', ';') END,
+                ', '
+            ) WITHIN GROUP (ORDER BY dest_id) AS destination_summary
+        FROM v$archive_dest_status
+        WHERE status NOT IN ('INACTIVE', 'DEFERRED')
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle archive-destination check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle archive-destination data was not returned")
+    total = parse_number(row[0] or 0)
+    unhealthy = parse_number(row[1] or 0)
+    summary = display_value(row[2] or "none configured")
+    status = metric_status(unhealthy, warning, critical)
+    total_t, unhealthy_t = map(format_decimal, (total, unhealthy))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Archive Destinations ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Enabled          : {total_t}")
+            print(f"Unhealthy        : {unhealthy_t}")
+            print(f"Destinations     : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$archive_dest_status")
+        print()
+    detail = f"; {summary}" if summary != "none configured" else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {unhealthy_t} unhealthy archive destination(s) "
+        f"across {total_t} enabled destination(s){detail} | "
+        f"'archive_dest_unhealthy'={unhealthy_t};{warning};{critical};0;{total_t} "
+        f"'archive_dest_enabled'={total_t};;;0;"
+    )
+    return status
+
+
+def active_sessions_check(args: argparse.Namespace) -> int:
+    """Count currently active user sessions and report the longest-running sessions."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "50"
+    critical = args.critical or "100"
+    query = """
+        WITH active_user_sessions AS (
+            SELECT username, sid, serial#, sql_id, last_call_et
+            FROM v$session
+            WHERE type = 'USER'
+              AND status = 'ACTIVE'
+              AND username IS NOT NULL
+              AND sid <> TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'))
+        ), ranked AS (
+            SELECT username, sid, serial#, sql_id, last_call_et,
+                   ROW_NUMBER() OVER (ORDER BY last_call_et DESC) AS rn
+            FROM active_user_sessions
+        )
+        SELECT
+            COUNT(*) AS active_sessions,
+            NVL(MAX(last_call_et), 0) AS longest_seconds,
+            LISTAGG(CASE WHEN rn <= 5 THEN username || ':' || sid || ':' || last_call_et || 's' END, ', ')
+                WITHIN GROUP (ORDER BY rn) AS session_summary
+        FROM ranked
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle active-session check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle active-session data was not returned")
+    active = parse_number(row[0] or 0)
+    longest = parse_number(row[1] or 0)
+    summary = display_value(row[2] or "none")
+    status = metric_status(active, warning, critical)
+    active_t, longest_t = map(format_decimal, (active, longest))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Active Sessions ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Active sessions  : {active_t}")
+            print(f"Longest active   : {longest_t} seconds")
+            print(f"Top sessions     : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$session")
+        print()
+    detail = f"; {summary}" if summary != "none" else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {active_t} active user session(s); "
+        f"longest active {longest_t}s{detail} | "
+        f"'active_sessions'={active_t};{warning};{critical};0; "
+        f"'active_session_longest'={longest_t}s;;;0;"
+    )
+    return status
+
+
+def top_waits_check(args: argparse.Namespace) -> int:
+    """Report current non-idle user-session waits by wait class."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "10"
+    critical = args.critical or "25"
+    query = """
+        WITH waits AS (
+            SELECT wait_class, COUNT(*) AS waiting_sessions,
+                   MAX(seconds_in_wait) AS longest_wait_seconds
+            FROM v$session
+            WHERE type = 'USER'
+              AND username IS NOT NULL
+              AND state = 'WAITING'
+              AND wait_class <> 'Idle'
+              AND sid <> TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'))
+            GROUP BY wait_class
+        ), ranked AS (
+            SELECT wait_class, waiting_sessions, longest_wait_seconds,
+                   ROW_NUMBER() OVER (ORDER BY waiting_sessions DESC, longest_wait_seconds DESC) rn
+            FROM waits
+        )
+        SELECT NVL(SUM(waiting_sessions), 0),
+               NVL(MAX(longest_wait_seconds), 0),
+               LISTAGG(CASE WHEN rn <= 5 THEN wait_class || ':' || waiting_sessions || '/' || longest_wait_seconds || 's' END, ', ')
+                   WITHIN GROUP (ORDER BY rn)
+        FROM ranked
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle top-waits check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle wait data was not returned")
+    waiting = parse_number(row[0] or 0)
+    longest = parse_number(row[1] or 0)
+    summary = display_value(row[2] or "none")
+    status = metric_status(waiting, warning, critical)
+    waiting_t, longest_t = map(format_decimal, (waiting, longest))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Top Waits ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Waiting sessions : {waiting_t}")
+            print(f"Longest wait     : {longest_t} seconds")
+            print(f"Wait classes     : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$session")
+        print()
+    detail = f"; {summary}" if summary != "none" else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {waiting_t} non-idle waiting user session(s); "
+        f"longest wait {longest_t}s{detail} | "
+        f"'waiting_sessions'={waiting_t};{warning};{critical};0; "
+        f"'longest_wait'={longest_t}s;;;0;"
+    )
+    return status
+
+
+def pdb_check(args: argparse.Namespace) -> int:
+    """Check pluggable database open and restricted status."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT COUNT(*) AS pdb_count,
+               SUM(CASE WHEN open_mode NOT IN ('READ WRITE', 'READ ONLY') OR restricted = 'YES' THEN 1 ELSE 0 END) AS unhealthy_pdbs,
+               LISTAGG(name || ':' || open_mode || CASE WHEN restricted = 'YES' THEN ':RESTRICTED' END, ', ')
+                   WITHIN GROUP (ORDER BY con_id) AS pdb_summary
+        FROM v$pdbs
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle PDB check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle PDB data was not returned")
+    total = parse_number(row[0] or 0)
+    unhealthy = parse_number(row[1] or 0)
+    summary = display_value(row[2] or "none")
+    status = metric_status(unhealthy, warning, critical)
+    total_t, unhealthy_t = map(format_decimal, (total, unhealthy))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Pluggable Databases ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"PDB count        : {total_t}")
+            print(f"Unhealthy PDBs   : {unhealthy_t}")
+            print(f"PDB summary      : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$pdbs")
+        print()
+    detail = f"; {summary}" if summary != "none" else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {unhealthy_t} unhealthy PDB(s) across {total_t} PDB(s){detail} | "
+        f"'pdb_unhealthy'={unhealthy_t};{warning};{critical};0;{total_t} "
+        f"'pdb_total'={total_t};;;0;"
+    )
+    return status
+
+def cdb_check(args: argparse.Namespace) -> int:
+    """Check container database identity and root database health."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT d.cdb,
+               d.open_mode,
+               d.database_role,
+               d.log_mode,
+               d.flashback_on,
+               i.status,
+               i.database_status,
+               i.logins,
+               (SELECT COUNT(*) FROM v$containers) AS container_count
+        FROM v$database d
+        CROSS JOIN v$instance i
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle CDB check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle CDB data was not returned")
+    cdb, open_mode, role, log_mode, flashback, instance_status, database_status, logins = map(display_value, row[:8])
+    containers = parse_number(row[8] or 0)
+    issues = decimal.Decimal(0)
+    issue_text = []
+    if cdb != "YES":
+        issues += 1; issue_text.append("not a CDB")
+    if open_mode not in ("READ WRITE", "READ ONLY", "READ ONLY WITH APPLY"):
+        issues += 1; issue_text.append(f"open mode {open_mode}")
+    if instance_status != "OPEN" or database_status != "ACTIVE":
+        issues += 1; issue_text.append(f"instance {instance_status}/{database_status}")
+    if logins != "ALLOWED":
+        issues += 1; issue_text.append(f"logins {logins}")
+    status = metric_status(issues, warning, critical)
+    issues_t, containers_t = map(format_decimal, (issues, containers))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Container Database ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"CDB              : {cdb}")
+        print(f"Open mode        : {open_mode}")
+        print(f"Database role    : {role}")
+        print(f"Containers       : {containers_t}")
+        if level >= 2:
+            print(f"Log mode         : {log_mode}")
+            print(f"Flashback        : {flashback}")
+            print(f"Instance         : {instance_status}/{database_status}")
+            print(f"Logins           : {logins}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$database, v$instance, v$containers")
+        print()
+    detail = f"; {', '.join(issue_text)}" if issue_text else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - CDB {cdb}, {open_mode}, role {role}; "
+        f"{containers_t} container(s), {issues_t} issue(s){detail} | "
+        f"'cdb_issues'={issues_t};{warning};{critical};0; "
+        f"'cdb_containers'={containers_t};;;0;"
+    )
+    return status
+
+
+def scheduler_windows_check(args: argparse.Namespace) -> int:
+    """Check Oracle Scheduler window configuration and current state."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT COUNT(*) AS window_count,
+               SUM(CASE WHEN enabled = 'TRUE' THEN 1 ELSE 0 END) AS enabled_windows,
+               SUM(CASE WHEN active = 'TRUE' THEN 1 ELSE 0 END) AS active_windows,
+               SUM(CASE WHEN enabled = 'TRUE' AND active = 'FALSE' AND next_start_date IS NULL THEN 1 ELSE 0 END) AS unhealthy_windows,
+               LISTAGG(window_name || ':' || CASE WHEN active = 'TRUE' THEN 'ACTIVE' WHEN enabled = 'TRUE' THEN 'ENABLED' ELSE 'DISABLED' END,
+                       ', ') WITHIN GROUP (ORDER BY window_name) AS window_summary
+        FROM dba_scheduler_windows
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle Scheduler-window check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle Scheduler-window data was not returned")
+    total = parse_number(row[0] or 0)
+    enabled = parse_number(row[1] or 0)
+    active = parse_number(row[2] or 0)
+    unhealthy = parse_number(row[3] or 0)
+    summary = display_value(row[4] or "none")
+    status = metric_status(unhealthy, warning, critical)
+    total_t, enabled_t, active_t, unhealthy_t = map(format_decimal, (total, enabled, active, unhealthy))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Scheduler Windows ===")
+        print(f"Host              : {args.host}")
+        print(f"Service           : {args.service}")
+        print(f"Username          : {args.username}")
+        print(f"Warning range     : {warning}")
+        print(f"Critical range    : {critical}")
+        if level >= 2:
+            print(f"Windows           : {total_t}")
+            print(f"Enabled           : {enabled_t}")
+            print(f"Active            : {active_t}")
+            print(f"Unhealthy         : {unhealthy_t}")
+            print(f"Summary           : {summary}")
+        if level >= 3:
+            print(f"Elapsed           : {elapsed_ms:.1f} ms")
+            print("SQL source        : dba_scheduler_windows")
+        print()
+    detail = f"; {summary}" if summary != "none" else ""
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {unhealthy_t} unhealthy Scheduler window(s) across {total_t} window(s); "
+        f"{enabled_t} enabled, {active_t} active{detail} | "
+        f"'scheduler_windows_unhealthy'={unhealthy_t};{warning};{critical};0;{total_t} "
+        f"'scheduler_windows_active'={active_t};;;0;{total_t} "
+        f"'scheduler_windows_enabled'={enabled_t};;;0;{total_t}"
+    )
+    return status
+
+
+
+def audit_growth_check(args: argparse.Namespace) -> int:
+    """Check unified audit record growth during the previous 24 hours."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "10000"
+    critical = args.critical or "50000"
+    query = """
+        SELECT SUM(CASE WHEN event_timestamp >= SYSTIMESTAMP - INTERVAL '24' HOUR THEN 1 ELSE 0 END) AS records_24h,
+               SUM(CASE WHEN event_timestamp >= SYSTIMESTAMP - INTERVAL '48' HOUR
+                         AND event_timestamp < SYSTIMESTAMP - INTERVAL '24' HOUR THEN 1 ELSE 0 END) AS records_previous_24h,
+               MAX(event_timestamp) AS latest_record
+        FROM unified_audit_trail
+        WHERE event_timestamp >= SYSTIMESTAMP - INTERVAL '48' HOUR
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle audit-growth check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle audit-growth data was not returned")
+    current = parse_number(row[0] or 0)
+    previous = parse_number(row[1] or 0)
+    latest = display_value(row[2] or "none")
+    delta = current - previous
+    status = metric_status(current, warning, critical)
+    current_t, previous_t, delta_t = map(format_decimal, (current, previous, delta))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Audit Growth ===")
+        print(f"Host              : {args.host}")
+        print(f"Service           : {args.service}")
+        print(f"Username          : {args.username}")
+        print(f"Warning range     : {warning}")
+        print(f"Critical range    : {critical}")
+        if level >= 2:
+            print(f"Records, 24h      : {current_t}")
+            print(f"Previous 24h      : {previous_t}")
+            print(f"Change            : {delta_t}")
+            print(f"Latest record     : {latest}")
+        if level >= 3:
+            print(f"Elapsed           : {elapsed_ms:.1f} ms")
+            print("SQL source        : unified_audit_trail")
+        print()
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {current_t} unified audit record(s) in 24h; "
+        f"previous 24h {previous_t}, change {delta_t}; latest {latest} | "
+        f"'audit_records_24h'={current_t};{warning};{critical};0; "
+        f"'audit_records_previous_24h'={previous_t};;;0; "
+        f"'audit_records_change'={delta_t};;;;"
+    )
+    return status
+
+
+def flashback_check(args: argparse.Namespace) -> int:
+    """Check Flashback Database state and retained flashback window."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "60:"
+    critical = args.critical or "30:"
+    query = """
+        SELECT d.flashback_on,
+               NVL(ROUND((SYSDATE - MIN(f.oldest_flashback_time)) * 24 * 60), 0) AS retained_minutes,
+               NVL(ROUND(SUM(f.flashback_size) / 1024 / 1024), 0) AS flashback_mib,
+               MIN(f.oldest_flashback_time) AS oldest_flashback_time
+        FROM v$database d
+        LEFT JOIN v$flashback_database_log f ON 1 = 1
+        GROUP BY d.flashback_on
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle flashback check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "Oracle flashback data was not returned")
+    flashback_on = display_value(row[0])
+    retained = parse_number(row[1] or 0)
+    size_mib = parse_number(row[2] or 0)
+    oldest = display_value(row[3] or "none")
+    status = CRITICAL if flashback_on not in ("YES", "RESTORE POINT ONLY") else metric_status(retained, warning, critical)
+    retained_t, size_t = map(format_decimal, (retained, size_mib))
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Flashback Database ===")
+        print(f"Host              : {args.host}")
+        print(f"Service           : {args.service}")
+        print(f"Username          : {args.username}")
+        print(f"Flashback state   : {flashback_on}")
+        print(f"Warning range     : {warning}")
+        print(f"Critical range    : {critical}")
+        if level >= 2:
+            print(f"Retained window   : {retained_t} min")
+            print(f"Flashback size    : {size_t} MiB")
+            print(f"Oldest flashback  : {oldest}")
+        if level >= 3:
+            print(f"Elapsed           : {elapsed_ms:.1f} ms")
+            print("SQL source        : v$database, v$flashback_database_log")
+        print()
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - Flashback Database {flashback_on}; retained window {retained_t} min, "
+        f"{size_t} MiB flashback data; oldest {oldest} | "
+        f"'flashback_retained_minutes'={retained_t}min;{warning};{critical};0; "
+        f"'flashback_size'={size_t}MiB;;;0;"
+    )
+    return status
+
+
+def resource_limits_check(args: argparse.Namespace) -> int:
+    """Check all numeric V$RESOURCE_LIMIT entries except dedicated modes."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "80"
+    critical = args.critical or "90"
+    query = """
+        SELECT
+            COUNT(*) AS resource_count,
+            NVL(MAX(utilization_pct), 0) AS maximum_pct,
+            LISTAGG(resource_name || ':' || TO_CHAR(ROUND(utilization_pct, 1)) || '%', ', ')
+                WITHIN GROUP (ORDER BY utilization_pct DESC) AS resource_summary
+        FROM (
+            SELECT resource_name,
+                   current_utilization * 100 / TO_NUMBER(limit_value) AS utilization_pct
+            FROM v$resource_limit
+            WHERE REGEXP_LIKE(limit_value, '^[0-9]+$')
+              AND TO_NUMBER(limit_value) > 0
+              AND resource_name NOT IN ('sessions', 'processes', 'transactions')
+        )
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args),
+                              params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle resource-limits check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "resource-limit data was not returned")
+    total = parse_number(row[0])
+    maximum_pct = parse_number(row[1])
+    summary = str(row[2] or "none")
+    status = metric_status(maximum_pct, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Resource Limits ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Resources        : {format_decimal(total)}")
+            print(f"Maximum percent  : {format_decimal(maximum_pct)}%")
+            print(f"Summary          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$resource_limit")
+        print()
+    total_text = format_decimal(total)
+    max_text = format_decimal(maximum_pct)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {total_text} additional resource limit(s); "
+        f"maximum utilization {max_text}%; {summary} | "
+        f"'resource_limits_max_pct'={max_text}%;{warning};{critical};0;100 "
+        f"'resource_limits_count'={total_text};;;0;"
+    )
+    return status
+
+
+def sql_profiles_check(args: argparse.Namespace) -> int:
+    """Check SQL profiles that are not enabled."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(*) AS profile_count,
+            SUM(CASE WHEN status <> 'ENABLED' THEN 1 ELSE 0 END) AS unhealthy_count,
+            LISTAGG(name || ':' || status, ', ')
+                WITHIN GROUP (ORDER BY CASE WHEN status <> 'ENABLED' THEN 0 ELSE 1 END, name)
+                AS profile_summary
+        FROM dba_sql_profiles
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args),
+                              params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle SQL-profile check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "SQL-profile data was not returned")
+    total = parse_number(row[0])
+    unhealthy = parse_number(row[1])
+    summary = str(row[2] or "none configured")
+    status = metric_status(unhealthy, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== SQL Profiles ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Password source  : {password_source(args)}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Profiles         : {format_decimal(total)}")
+            print(f"Not enabled      : {format_decimal(unhealthy)}")
+            print(f"Summary          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : dba_sql_profiles")
+        print()
+    total_text = format_decimal(total)
+    unhealthy_text = format_decimal(unhealthy)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {unhealthy_text} SQL profile(s) not enabled "
+        f"across {total_text} profile(s); {summary} | "
+        f"'sql_profiles_unhealthy'={unhealthy_text};{warning};{critical};0;{total_text} "
+        f"'sql_profiles_total'={total_text};;;0;"
+    )
+    return status
+
+
+def cache_check(args: argparse.Namespace) -> int:
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "90:"
+    critical = args.critical or "80:"
+    query = """
+        SELECT ROUND(
+            (1 - (physical_reads / NULLIF(db_block_gets + consistent_gets, 0))) * 100,
+            2
+        ) AS cache_hit_pct
+        FROM (
+            SELECT
+                SUM(CASE WHEN name = 'physical reads' THEN value ELSE 0 END) physical_reads,
+                SUM(CASE WHEN name = 'db block gets' THEN value ELSE 0 END) db_block_gets,
+                SUM(CASE WHEN name = 'consistent gets' THEN value ELSE 0 END) consistent_gets
+            FROM v$sysstat
+            WHERE name IN ('physical reads', 'db block gets', 'consistent gets')
+        )
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle cache check failed: {oracle_error_message(exc)}")
+    if not row or row[0] is None:
+        die(UNKNOWN, "cache hit ratio could not be calculated")
+    value = parse_number(row[0])
+    status = metric_status(value, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Buffer Cache ===")
+        print(f"Host            : {args.host}")
+        print(f"Service         : {args.service}")
+        print(f"Username        : {args.username}")
+        print(f"Password source : {password_source(args)}")
+        print(f"Warning range   : {warning}")
+        print(f"Critical range  : {critical}")
+        if level >= 2:
+            print(f"Cache hit ratio : {format_decimal(value)}%")
+        if level >= 3:
+            print(f"Elapsed         : {elapsed_ms:.1f} ms")
+            print("SQL source      : v$sysstat")
+        print()
+    rendered = format_decimal(value)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - buffer cache hit ratio {rendered}% | "
+        f"'cache_hit_pct'={rendered}%;{warning};{critical};0;100"
+    )
+    return status
+
+
+def tablespace_summary(evaluated: Sequence[tuple[str, decimal.Decimal]], top: int) -> str:
+    """Return a concise highest-utilization tablespace summary."""
+    if top == 0:
+        return f"checked {len(evaluated)} tablespace(s)"
+    shown = evaluated[:top]
+    entries = ", ".join(
+        f"{name}={format_decimal(pct)}%" for name, pct in shown
+    )
+    return f"top {len(shown)} of {len(evaluated)} tablespace(s): {entries}"
+
+
+def tablespace_check(args: argparse.Namespace) -> int:
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "80"
+    critical = args.critical or "90"
+    source = args.tablespace_view or "DBA_TABLESPACE_USAGE_METRICS"
+    percentage_column = "USED_PCT" if args.tablespace_view else "USED_PERCENT"
+    predicates = ["(:tablespace IS NULL OR UPPER(tablespace_name) = UPPER(:tablespace))"]
+    binds: dict[str, object] = {"tablespace": args.tablespace}
+
+    if args.database is not None:
+        predicates.append("UPPER(database_name) = UPPER(:database)")
+        binds["database"] = args.database
+    if args.server is not None:
+        predicates.append("UPPER(server_name) = UPPER(:server)")
+        binds["server"] = args.server
+    for index, name in enumerate(args.exclude_tablespace):
+        bind_name = f"exclude_tablespace_{index}"
+        predicates.append(f"UPPER(tablespace_name) <> UPPER(:{bind_name})")
+        binds[bind_name] = name
+
+    query = f"""
+        SELECT tablespace_name, ROUND({percentage_column}, 2) AS used_pct
+        FROM {source}
+        WHERE {' AND '.join(predicates)}
+        ORDER BY {percentage_column} DESC, tablespace_name
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args), params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query, binds)
+                rows = cursor.fetchall()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle tablespace check failed: {oracle_error_message(exc)}")
+    if not rows:
+        if args.tablespace:
+            die(UNKNOWN, f"tablespace {args.tablespace!r} was not found")
+        die(UNKNOWN, "no tablespace usage rows were returned")
+
+    evaluated = [(str(name), parse_number(pct)) for name, pct in rows]
+    worst_name, worst_pct = evaluated[0]
+    status = metric_status(worst_pct, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+
+    if level >= 1:
+        print("=== Tablespace Usage ===")
+        print(f"Host            : {args.host}")
+        print(f"Service         : {args.service}")
+        print(f"Username        : {args.username}")
+        print(f"Password source : {password_source(args)}")
+        print(f"Tablespace      : {args.tablespace or 'all tablespaces'}")
+        if args.database is not None:
+            print(f"Database        : {args.database}")
+        if args.server is not None:
+            print(f"Server          : {args.server}")
+        if args.exclude_tablespace:
+            print(f"Excluded        : {', '.join(args.exclude_tablespace)}")
+        print(f"SQL source      : {source}")
+        print(f"Warning range   : {warning}")
+        print(f"Critical range  : {critical}")
+        if level >= 2:
+            shown = evaluated[:args.debug_rows]
+            print(f"Rows shown      : {len(shown)} of {len(evaluated)}")
+            print()
+            print(format_result_table(
+                ["TABLESPACE_NAME", "USED_PCT"],
+                [(name, format_decimal(pct)) for name, pct in shown],
+            ))
+            if len(evaluated) > args.debug_rows:
+                print(f"... {len(evaluated) - args.debug_rows} additional tablespaces omitted")
+        if level >= 3:
+            print(f"Elapsed         : {elapsed_ms:.1f} ms")
+        print()
+
+    perf = " ".join(
+        f"'{safe_perf_label(name)}_used_pct'={format_decimal(pct)}%;{warning};{critical};0;100"
+        for name, pct in evaluated
+    )
+    summary = tablespace_summary(evaluated, args.top)
+    print(f"ORACLE {STATUS_TEXT[status]} - {summary} | {perf}")
+    return status
+
+
+def sql_check(args: argparse.Namespace) -> int:
+    query = read_query(args)
+    password = read_password(args)
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+
+    signal.signal(signal.SIGALRM, timeout_handler)
+    signal.alarm(args.timeout)
+    started_connect = time.monotonic()
+
+    try:
+        with oracledb.connect(
+            user=args.username,
+            password=password,
+            params=connection_params(args),
+        ) as connection:
+            connect_ms = (time.monotonic() - started_connect) * 1000
+            connection.call_timeout = args.timeout * 1000
+
+            started_query = time.monotonic()
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                column_names = [item[0] for item in (cursor.description or [])]
+                rows = cursor.fetchmany(args.debug_rows + 1) if level >= 2 else []
+                if level < 2:
+                    first = cursor.fetchone()
+                    if first is not None:
+                        rows = [first]
+                        second = cursor.fetchone()
+                        if second is not None:
+                            rows.append(second)
+                query_ms = (time.monotonic() - started_query) * 1000
+
+            if level >= 1:
+                print("=== Connection ===")
+                print(f"Host      : {args.host}")
+                print(f"Port      : {args.port}")
+                print(f"Service   : {args.service}")
+                print(f"Username  : {args.username}")
+                print(f"Auth      : {password_source(args)}")
+                if level >= 3:
+                    print(f"Driver    : python-oracledb {oracledb.__version__}")
+                    print(f"Mode      : {'Thin' if oracledb.is_thin_mode() else 'Thick'}")
+                    print(f"Connect ms: {connect_ms:.1f}")
+                    print(f"Query ms  : {query_ms:.1f}")
+                print()
+                print("=== SQL ===")
+                print(query)
+                print()
+                print("=== Result ===")
+                print(f"Columns       : {len(column_names)}")
+                if level >= 2:
+                    shown_rows = rows[: args.debug_rows]
+                    more_rows = len(rows) > args.debug_rows
+                    print(f"Rows shown    : {len(shown_rows)}")
+                    if more_rows:
+                        print(f"More rows     : yes (output limited to {args.debug_rows})")
+                    if column_names:
+                        print()
+                        print(format_result_table(column_names, shown_rows))
+                    elif not shown_rows:
+                        print("(no rows)")
+                    print()
+
+            if not rows:
+                die(UNKNOWN, "query returned no rows")
+            if not column_names:
+                die(UNKNOWN, "query returned no columns")
+            if len(rows) > 1:
+                suffix = f"; showing first {args.debug_rows}" if level >= 2 else ""
+                die(UNKNOWN, f"query returned more than one row{suffix}")
+
+            result = rows[0][0]
+
+    except PluginTimeout:
+        die(UNKNOWN, f"plugin timed out after {args.timeout} seconds")
+    except oracledb.Error as exc:
+        error_obj = exc.args[0] if exc.args else exc
+        message = getattr(error_obj, "message", str(error_obj)).strip()
+        die(CRITICAL, f"Oracle connection/query failed: {message}")
+    finally:
+        signal.alarm(0)
+
+    if args.expect or args.expect_regex:
+        actual = "" if result is None else str(result).strip()
+        if args.expect is not None:
+            matched = actual == args.expect
+            expected = repr(args.expect)
+        else:
+            try:
+                matched = re.fullmatch(args.expect_regex, actual) is not None
+            except re.error as exc:
+                die(UNKNOWN, f"invalid --expect-regex: {exc}")
+            expected = f"regex {args.expect_regex!r}"
+        if matched:
+            print(f"ORACLE OK - {args.label}={actual}")
+            return OK
+        print(f"ORACLE CRITICAL - {args.label}={actual!r}; expected {expected}")
+        return CRITICAL
+
+    number = parse_number(result)
+    status = CRITICAL if range_alerts(number, args.critical) else (
+        WARNING if range_alerts(number, args.warning) else OK
+    )
+    value_text = format_decimal(number)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {args.label}={value_text}{args.unit} | "
+        f"'{safe_perf_label(args.label)}'={value_text}{args.unit};"
+        f"{args.warning or ''};{args.critical or ''};{args.minimum or ''};{args.maximum or ''}"
+    )
+    return status
+
+
+def services_latency_check(args: argparse.Namespace) -> int:
+    """Check current per-service database response time from V$SERVICEMETRIC."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "100"
+    critical = args.critical or "500"
+    query = """
+        SELECT
+            COUNT(*) AS service_count,
+            NVL(MAX(dbtimepercall / 1000), 0) AS maximum_ms,
+            NVL(SUM(callspersec), 0) AS calls_per_second,
+            LISTAGG(service_name || ':' || TO_CHAR(ROUND(dbtimepercall / 1000, 1)) || 'ms', ', ')
+                WITHIN GROUP (ORDER BY dbtimepercall DESC) AS service_summary
+        FROM v$servicemetric
+        WHERE intsize_csec = (SELECT MAX(intsize_csec) FROM v$servicemetric)
+          AND service_name NOT LIKE 'SYS$%'
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args),
+                              params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle service-latency check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "service metric data was not returned")
+    total = parse_number(row[0])
+    maximum_ms = parse_number(row[1])
+    calls_per_second = parse_number(row[2])
+    summary = str(row[3] or "no active service metrics")
+    status = metric_status(maximum_ms, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Service Latency ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Warning range    : {warning} ms")
+        print(f"Critical range   : {critical} ms")
+        if level >= 2:
+            print(f"Services         : {format_decimal(total)}")
+            print(f"Maximum latency  : {format_decimal(maximum_ms)} ms")
+            print(f"Calls per second : {format_decimal(calls_per_second)}")
+            print(f"Summary          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : v$servicemetric")
+        print()
+    total_text = format_decimal(total)
+    max_text = format_decimal(maximum_ms)
+    calls_text = format_decimal(calls_per_second)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {total_text} service metric(s); maximum database time per call "
+        f"{max_text} ms; {calls_text} calls/s; {summary} | "
+        f"'service_latency_max'={max_text}ms;{warning};{critical};0; "
+        f"'service_calls_per_sec'={calls_text};;;0; "
+        f"'service_metric_count'={total_text};;;0;"
+    )
+    return status
+
+
+def sql_plan_check(args: argparse.Namespace) -> int:
+    """Check enabled and reproducible accepted SQL plan baselines."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "0"
+    critical = args.critical or "1"
+    query = """
+        SELECT
+            COUNT(*) AS plan_count,
+            SUM(CASE WHEN enabled <> 'YES' OR (accepted = 'YES' AND reproduced <> 'YES') THEN 1 ELSE 0 END)
+                AS unhealthy_count,
+            LISTAGG(plan_name || ':' || enabled || '/' || accepted || '/' || reproduced, ', ')
+                WITHIN GROUP (ORDER BY
+                    CASE WHEN enabled <> 'YES' OR (accepted = 'YES' AND reproduced <> 'YES') THEN 0 ELSE 1 END,
+                    plan_name) AS plan_summary
+        FROM dba_sql_plan_baselines
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args),
+                              params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle SQL-plan check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "SQL-plan baseline data was not returned")
+    total = parse_number(row[0])
+    unhealthy = parse_number(row[1])
+    summary = str(row[2] or "none configured")
+    status = metric_status(unhealthy, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== SQL Plan Baselines ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Username         : {args.username}")
+        print(f"Warning range    : {warning}")
+        print(f"Critical range   : {critical}")
+        if level >= 2:
+            print(f"Plans            : {format_decimal(total)}")
+            print(f"Unhealthy        : {format_decimal(unhealthy)}")
+            print(f"Summary          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print("SQL source       : dba_sql_plan_baselines")
+        print()
+    total_text = format_decimal(total)
+    unhealthy_text = format_decimal(unhealthy)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - {unhealthy_text} unhealthy SQL plan baseline(s) "
+        f"across {total_text} plan(s); {summary} | "
+        f"'sql_plan_unhealthy'={unhealthy_text};{warning};{critical};0;{total_text} "
+        f"'sql_plan_total'={total_text};;;0;"
+    )
+    return status
+
+
+def goldengate_check(args: argparse.Namespace) -> int:
+    """Check GoldenGate heartbeat lag from an automatically discovered GG_LAG view."""
+    level = max(effective_debug_level(args), 1 if args.verbose else 0)
+    warning = args.warning or "60"
+    critical = args.critical or "300"
+    discovery_query = """
+        SELECT owner
+        FROM all_views
+        WHERE view_name = 'GG_LAG'
+        ORDER BY CASE WHEN owner = USER THEN 0 ELSE 1 END, owner
+    """
+    started = time.monotonic()
+    try:
+        with oracledb.connect(user=args.username, password=read_password(args),
+                              params=connection_params(args)) as connection:
+            connection.call_timeout = args.timeout * 1000
+            with connection.cursor() as cursor:
+                cursor.execute(discovery_query)
+                owners = [str(row[0]) for row in cursor.fetchall()]
+                if not owners:
+                    elapsed_ms = (time.monotonic() - started) * 1000
+                    if level >= 1:
+                        print("=== Oracle GoldenGate ===")
+                        print(f"Host             : {args.host}")
+                        print(f"Service          : {args.service}")
+                        print("Heartbeat view   : not configured")
+                        if level >= 3:
+                            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+                            print("SQL source       : all_views")
+                        print()
+                    print("ORACLE OK - GoldenGate heartbeat monitoring is not configured | 'goldengate_paths'=0;;;0;")
+                    return OK
+                owner = owners[0]
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_$#]*", owner):
+                    die(UNKNOWN, f"invalid GoldenGate heartbeat view owner returned by Oracle: {owner!r}")
+                query = f"""
+                    SELECT
+                        COUNT(*) AS path_count,
+                        NVL(MAX(GREATEST(NVL(incoming_lag, 0), NVL(outgoing_lag, 0))), 0) AS maximum_lag,
+                        NVL(MAX(GREATEST(NVL(incoming_heartbeat_age, 0), NVL(outgoing_heartbeat_age, 0))), 0) AS maximum_age,
+                        LISTAGG(
+                            remote_database || ':' ||
+                            TO_CHAR(ROUND(GREATEST(NVL(incoming_lag, 0), NVL(outgoing_lag, 0)))) || 's', ', '
+                        ) WITHIN GROUP (ORDER BY GREATEST(NVL(incoming_lag, 0), NVL(outgoing_lag, 0)) DESC)
+                            AS path_summary
+                    FROM {owner}.gg_lag
+                """
+                cursor.execute(query)
+                row = cursor.fetchone()
+    except oracledb.Error as exc:
+        die(CRITICAL, f"Oracle GoldenGate check failed: {oracle_error_message(exc)}")
+    if not row:
+        die(UNKNOWN, "GoldenGate heartbeat data was not returned")
+    paths = parse_number(row[0])
+    maximum_lag = parse_number(row[1])
+    maximum_age = parse_number(row[2])
+    summary = str(row[3] or "no replication paths")
+    status = metric_status(maximum_lag, warning, critical)
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if level >= 1:
+        print("=== Oracle GoldenGate ===")
+        print(f"Host             : {args.host}")
+        print(f"Service          : {args.service}")
+        print(f"Heartbeat owner  : {owner}")
+        print(f"Warning range    : {warning} seconds")
+        print(f"Critical range   : {critical} seconds")
+        if level >= 2:
+            print(f"Replication paths: {format_decimal(paths)}")
+            print(f"Maximum lag      : {format_decimal(maximum_lag)} seconds")
+            print(f"Maximum age      : {format_decimal(maximum_age)} seconds")
+            print(f"Summary          : {summary}")
+        if level >= 3:
+            print(f"Elapsed          : {elapsed_ms:.1f} ms")
+            print(f"SQL source       : {owner}.GG_LAG")
+        print()
+    paths_text = format_decimal(paths)
+    lag_text = format_decimal(maximum_lag)
+    age_text = format_decimal(maximum_age)
+    print(
+        f"ORACLE {STATUS_TEXT[status]} - GoldenGate {paths_text} replication path(s); "
+        f"maximum lag {lag_text}s, heartbeat age {age_text}s; {summary} | "
+        f"'goldengate_lag_max'={lag_text}s;{warning};{critical};0; "
+        f"'goldengate_heartbeat_age_max'={age_text}s;;;0; "
+        f"'goldengate_paths'={paths_text};;;0;"
+    )
+    return status
+
+
+MODE_HANDLERS = {
+    "listener": listener_check,
+    "connect": connect_check,
+    "sessions": sessions_check,
+    "processes": processes_check,
+    "transactions": transactions_check,
+    "blocking": blocking_check,
+    "locks": locks_check,
+    "archive": archive_check,
+    "flash_recovery": flash_recovery_check,
+    "pga": pga_check,
+    "sga": sga_check,
+    "backup": backup_check,
+    "invalid_objects": invalid_objects_check,
+    "dataguard": dataguard_check,
+    "wait_events": wait_events_check,
+    "asm": asm_check,
+    "temp": temp_check,
+    "undo": undo_check,
+    "instance": instance_check,
+    "jobs": jobs_check,
+    "alerts": alerts_check,
+    "redo": redo_check,
+    "io": io_check,
+    "rac": rac_check,
+    "services": services_check,
+    "asm_rebalance": asm_rebalance_check,
+    "datapump": datapump_check,
+    "longops": longops_check,
+    "fra_files": fra_files_check,
+    "patches": patches_check,
+    "resource_manager": resource_manager_check,
+    "standby_apply": standby_apply_check,
+    "memory": memory_check,
+    "fra_restore_points": fra_restore_points_check,
+    "password_expiry": password_expiry_check,
+    "unusable_indexes": unusable_indexes_check,
+    "datafile_status": datafile_status_check,
+    "stale_statistics": stale_statistics_check,
+    "dictionary_errors": dictionary_errors_check,
+    "segment_growth": segment_growth_check,
+    "filesystem": filesystem_check,
+    "asm_disk": asm_disk_check,
+    "archive_dest": archive_dest_check,
+    "active_sessions": active_sessions_check,
+    "top_waits": top_waits_check,
+    "pdb": pdb_check,
+    "cdb": cdb_check,
+    "scheduler_windows": scheduler_windows_check,
+    "audit_growth": audit_growth_check,
+    "flashback": flashback_check,
+    "resource_limits": resource_limits_check,
+    "sql_profiles": sql_profiles_check,
+    "services_latency": services_latency_check,
+    "sql_plan": sql_plan_check,
+    "goldengate": goldengate_check,
+    "cache": cache_check,
+    "tablespace": tablespace_check,
+    "sql": sql_check,
+}
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    args.mode = normalize_mode(args.mode)
+    validate_args(args)
+
+    try:
+        handler = MODE_HANDLERS[args.mode]
+    except KeyError as exc:
+        raise RuntimeError(f"Unhandled mode: {args.mode}") from exc
+
+    return handler(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
